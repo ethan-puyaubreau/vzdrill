@@ -91,6 +91,7 @@ class Allowlist(unittest.TestCase):
         self.assertEqual(args[args.index("--rootfs") + 1], "local-lvm:8")
         self.assertEqual(args[args.index("--mp1") + 1], "local-lvm:0.5,mp=/db,backup=1")
         self.assertEqual(args[args.index("--onboot") + 1], "0")
+        self.assertEqual(args[args.index("--protection") + 1], "0")
         self.assertEqual(args[args.index("--unprivileged") + 1], "1")
         for word in ("--unique", "--force", "--mp0", "--mp2", "--mp3", "--mp4"):
             self.assertNotIn(word, args)
@@ -166,6 +167,8 @@ class Ownership(unittest.TestCase):
         self.assertTrue(v.is_ours("lock: create\nmeta: uid=a\n", state))
         self.assertFalse(v.is_ours("lock: create\nmeta: uid=b\n", state))
         self.assertFalse(v.is_ours("lock: create\nmeta: uid=a\nrootfs: s:vm-1-disk-0\n", state))
+        self.assertFalse(v.is_ours("lock: create\nmeta: uid=a\n", {**state, "identity": None}))
+        self.assertTrue(v.is_ours("lock: create\n", {**state, "identity": None}))      # no identity before 9.2
         self.assertFalse(v.is_ours("meta: uid=a\n", state))
         self.assertFalse(v.is_ours("lock: create\nmeta: uid=a\n", {**state, "step": "guest"}))
 
@@ -276,6 +279,36 @@ class Stream(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(tar)) as t:
             header[t.getmembers()[1].offset + 3] ^= 1
         self.assertEqual(self.walk(bytes(header))[3][0], "FAIL")
+
+    def test_large_sparse_member(self):
+        # What GNU tar writes for a sparse file with more than 8 GiB of data, at a small scale.
+        out = io.BytesIO(make_tar(["etc/vzdump/pct.conf"]).rstrip(b"\0"))
+        out.seek(0, 2)
+        out.write(bytes(-out.tell() % 512))
+        stored = b"1\n8192\n1024\n".ljust(512, b"\0") + b"x" * 1024
+        with tarfile.open(fileobj=out, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            info = tarfile.TarInfo("./GNUSparseFile.0/disk")
+            info.size = len(stored)
+            info.pax_headers = {"GNU.sparse.major": "1", "GNU.sparse.minor": "0", "GNU.sparse.name": "./disk",
+                                "GNU.sparse.realsize": "9216", "size": str(len(stored))}
+            tar.addfile(info, io.BytesIO(stored))
+            last = tarfile.TarInfo("./after")
+            last.mtime = 77
+            tar.addfile(last)
+        _, sent, newest, bad = self.walk(out.getvalue(), ["/after"])
+        self.assertIsNone(bad)
+        self.assertEqual((sent, newest), (out.getvalue(), {"/after": 77}))
+
+    def test_hard_links_count(self):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as tar:
+            conf = tarfile.TarInfo("./etc/vzdump/pct.conf")
+            conf.size = len(SAFE)
+            tar.addfile(conf, io.BytesIO(SAFE.encode()))
+            link = tarfile.TarInfo("./b.db")
+            link.type, link.linkname, link.mtime = tarfile.LNKTYPE, "./a.db", 5
+            tar.addfile(link)
+        self.assertEqual(self.walk(out.getvalue(), ["/b.db"])[2], {"/b.db": 5})
 
     def test_config_not_first(self):
         with self.assertRaises(v.Stop) as caught:
@@ -419,6 +452,24 @@ class Reports(unittest.TestCase):
                 f.write('{"guest": null, "verdict": "ERROR", "time": 1}\nnot json\n{"guest": "1"}\n'
                         '{"guest": "1", "verdict": "PASS", "time": 5}\n')
             self.assertEqual([e["time"] for e in v.history()], [5])
+
+    def test_a_renamed_file_has_no_date(self):
+        cfg = v.parse_config('storage = "s"\n[guest.1]\nmax_age = "2d"')
+        with tempfile.NamedTemporaryFile() as f:
+            args = v.parser().parse_args(["run", f.name, "--name", "1"])
+            self.assertIn("--date", v.Drill(cfg, args).execute()["detail"])
+
+    def test_a_guest_on_another_node_is_a_leftover(self):
+        state = {"run": RUN, "vmid": 990000, "step": "guest", "storage": "s", "bridge": "none0"}
+        with mock.patch.object(v, "cluster_guests", return_value={"990000"}):
+            self.assertIn("not touched", v.remove(state, 990000, 990099)[0])
+
+    def test_a_slow_node_is_not_a_bad_backup(self):
+        drill = v.Drill({"boot_timeout": 0.01}, mock.Mock())
+        with mock.patch.object(v, "sh", return_value=(124, "", "timed out")), mock.patch.object(v, "pause"):
+            with self.assertRaises(v.Stop) as caught:
+                drill.settle(990000)
+        self.assertNotIn("stopped", caught.exception.detail)
 
     def test_a_bug_is_an_error(self):
         with mock.patch.object(v.Drill, "drill", side_effect=KeyError("x")):

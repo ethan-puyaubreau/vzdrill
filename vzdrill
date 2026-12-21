@@ -462,6 +462,7 @@ def restore_args(plan, vmid, storage, run):
         args += [f"--{key}", net]
     # No --unique: it replaces the given netN with the archived ones, bridge and address included.
     return args + ["--unprivileged", plan["keep"]["unprivileged"], "--onboot", "0",
+                   "--protection", "0",     # or an archived one would forbid the cleanup
                    "--memory", plan["keep"]["memory"], "--tags", TAG, "--description", marker(run)]
 
 
@@ -617,6 +618,21 @@ class Tee:
         self.kept = []
 
 
+class Member(tarfile.TarInfo):
+    """Python up to 3.13 loses its place after a sparse member with more than 8 GiB of data: it
+    skips the real size of the file instead of the size in the archive."""
+
+    def _proc_gnusparse_10(self, following, headers, tar):
+        following.start = following.offset_data
+        super()._proc_gnusparse_10(following, headers, tar)
+
+    def _proc_pax(self, tar):
+        member = super()._proc_pax(tar)
+        if "size" in member.pax_headers and hasattr(member, "start"):
+            tar.offset = member.start + member._block(int(member.pax_headers["size"]))
+        return member
+
+
 class Archive:
     """Walks the tar once: config first, then file times while the bytes go to pct."""
 
@@ -627,7 +643,7 @@ class Archive:
         try:
             with Interrupts.allowed():
                 if self.tar is None:
-                    self.tar = tarfile.open(fileobj=self.tee, mode="r|", bufsize=CHUNK)
+                    self.tar = tarfile.open(fileobj=self.tee, mode="r|", bufsize=CHUNK, tarinfo=Member)
                 member = self.tar.next()
                 self.tar.members = []       # tarfile would keep every header in memory
                 return member
@@ -661,7 +677,7 @@ class Archive:
             self.tee.replay(sink)
         started()
         while (member := self.next()) is not None:
-            if member.isreg():
+            if member.isreg() or member.islnk():
                 name = "/" + os.path.normpath(member.name)
                 for pattern in patterns:
                     if fnmatch.fnmatchcase(name, pattern):
@@ -768,8 +784,9 @@ def require_isolated(name, members=()):
 
 def net_probe(probe):
     if probe["type"] == "tcp":
-        with socket.create_connection((probe["host"], probe["port"]), 10):
-            return None
+        with socket.create_connection((probe["host"], probe["port"]), 10) as s:
+            # On loopback, Linux can pick the target port as the source and connect to itself.
+            return "nothing listens" if s.getsockname() == s.getpeername() else None
     u = urllib.parse.urlsplit(probe["url"])
     if u.scheme == "https":
         conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=10,
@@ -983,7 +1000,7 @@ def is_ours(raw, state):
     conf, lxc, odd = parse_conf(raw)
     return (state.get("step") == "restore" and not lxc and not odd and conf.get("lock") == "create"
             and set(conf) <= {"lock", "meta"}
-            and state.get("identity") in (None, conf.get("meta")))
+            and state.get("identity") == conf.get("meta"))
 
 
 def restore_running(state):
@@ -1005,7 +1022,7 @@ def remove(state, first, last):
     if raw is not None:
         if not first <= vmid <= last or not is_ours(raw, state):
             return [f"guest {vmid} does not carry the marker of run {run}: not touched. "
-                    f"If it is a leftover: pct stop {vmid}; pct destroy {vmid}"]
+                    f"If it is a leftover: pct stop {vmid}; pct unlock {vmid}; pct destroy {vmid}"]
         if sh("pct", "status", vmid)[1].strip() != "status: stopped":
             sh("pct", "stop", vmid)
         if "lock" in parse_conf(raw)[0]:
@@ -1014,7 +1031,12 @@ def remove(state, first, last):
         rc, out, err = sh("pct", "destroy", vmid, timeout=300)
         if read(conf) is not None:
             left.append(f"guest {vmid}: pct destroy failed: {tail(err or out, 300)}")
-    if first <= vmid <= last and str(vmid) not in cluster_guests() and state.get("step"):
+    for path in glob.glob(f"{conf}.tmp.*"):      # killed between the write and the rename
+        os.unlink(path)
+    exists = str(vmid) in cluster_guests()
+    if exists and raw is None and state.get("step"):
+        left.append(f"guest {vmid} exists, but not as a container of this node: not touched")
+    if first <= vmid <= last and not exists and state.get("step"):
         # The VMID had no volume when the run began, so these are ours even without a config.
         for volid, owner in storage_volumes(state["storage"]):
             if owner == str(vmid) and own_volume(volid, vmid):
@@ -1170,9 +1192,6 @@ class Drill:
         if args.stdin:
             self.fd, self.expected = 0, (args.sha256 or "").lower() or None
             report["archive"] = "stdin"
-            if args.date and not (date := parse_date(args.date)):
-                raise error("--date is not a date")
-            self.date = date if args.date else None
         else:
             name = os.path.basename(args.archive)
             report["archive"] = name
@@ -1184,15 +1203,17 @@ class Drill:
                 self.fd = os.open(args.archive, os.O_RDONLY | os.O_CLOEXEC)     # S9
             except OSError as e:
                 raise error(f"cannot open the archive: {e}") from None
-            self.date = self.date or dt.datetime.fromtimestamp(os.fstat(self.fd).st_mtime).astimezone()
             self.expected = (args.sha256 or "").lower() or sidecar(args.archive)
             if not report["guest"]:
                 raise error("the file name has no guest number; use --name")
+        if args.date and not (date := parse_date(args.date)):
+            raise error("--date is not a date")
+        self.date = date if args.date else self.date
         self.guest = guest_config(self.cfg, report["guest"])
         if self.date:
             report["archive_age_h"] = round((time.time() - self.date.timestamp()) / 3600, 1)
         elif self.guest["max_age"] or any(p["type"] == "fresh" for p in self.guest["probe"]):
-            raise error("max_age and fresh need the archive date: use --date")
+            raise error("max_age and fresh need the archive date, which the file name does not give: use --date")
 
     def archive_problem(self):
         """Raise the verdict of the archive itself, once it was read to its end."""
@@ -1210,8 +1231,9 @@ class Drill:
         self.archive = Archive(self.source.proc.stdout)
         raw = self.archive.config()
         if raw is None:
-            while self.source.proc.stdout.read(CHUNK):
-                pass
+            with Interrupts.allowed():
+                while self.source.proc.stdout.read(CHUNK):
+                    pass
             self.archive_problem()
             raise error("no guest config in the archive")
         return raw
@@ -1230,13 +1252,18 @@ class Drill:
             raise Stop("SKIPPED", problem)
         return plan
 
+    @staticmethod
+    def no_vzdump():
+        # Repeated before each change: a job for "all guests" would take the clone too.
+        if vzdump_running():
+            raise error("a vzdump job is running on this node")
+
     def drill(self):
         cfg, report = self.cfg, self.report
         self.open()
         if load_state():
             raise error("an earlier run left something behind; run: vzdrill cleanup --apply")
-        if vzdump_running():
-            raise error("a vzdump job is running on this node")
+        self.no_vzdump()
         self.step("plan")
         plan = self.make_plan()
         vmid = pick_vmid(*cfg["vmid_range"], cfg["storage"])
@@ -1258,15 +1285,19 @@ class Drill:
         report["restore_s"] = round(time.monotonic() - begin)
 
         self.step("config")
+        self.no_vzdump()
         write_atomic(conf_path(vmid), final_config(plan, read(conf_path(vmid), ""), self.run))
         if bad := config_problems(read(conf_path(vmid), ""), vmid, bridge, self.run):
             raise error(f"the config of the clone is not safe: {'; '.join(bad)}")
         require_isolated(bridge)
 
         self.step("boot")
+        self.no_vzdump()
         self.save(step="guest")
         begin = time.monotonic()
         rc, out, err = sh("pct", "start", vmid)
+        if rc in (124, 127):
+            raise error("pct start could not be run to its end", err)
         if rc:
             raise Stop("FAIL", "the guest does not start", tail(err or out))
         members = [f"veth{vmid}i{key[3:]}" for key in plan["nets"]]
@@ -1313,7 +1344,8 @@ class Drill:
             newest = self.archive.rest(FullWriter(self.pct.stdin), patterns, started)
             self.pct.stdin.close()
         except SinkClosed:
-            self.pct.wait()
+            with Interrupts.allowed():
+                self.pct.wait()
             raise error("pct restore stopped before the end of the archive", output()) from None
         with Interrupts.allowed():
             code = self.pct.wait()
@@ -1328,17 +1360,21 @@ class Drill:
         while (waited := time.monotonic() - begin) < self.cfg["boot_timeout"]:
             pid = sh("lxc-info", "-n", vmid, "-pH")[1].strip()
             if not pid:
-                raise Stop("FAIL", "the guest stopped while it was starting")
+                if sh("pct", "status", vmid)[1].strip() == "status: stopped":
+                    raise Stop("FAIL", "the guest stopped while it was starting")
+                pause(1)
+                continue
             if (read(f"/proc/{pid}/comm") or "").strip() == "systemd":
                 state = sh("pct", "exec", vmid, "--", "systemctl", "is-system-running", timeout=30)[1].strip()
                 done = state in ("running", "degraded")
                 if state == "maintenance":
                     raise Stop("FAIL", "systemd is in maintenance mode")
             else:       # neither systemd nor OpenRC: staying alive for a while is all there is to see
-                state = sh("pct", "exec", vmid, "--", "sh", "-c", "test -x /sbin/openrc && echo openrc; "
+                code, out, _ = sh("pct", "exec", vmid, "--", "sh", "-c", "test -x /sbin/openrc && echo openrc; "
                            "cat /run/openrc/softlevel; test -e /run/openrc/rc.starting && echo; "
-                           "test -e /run/openrc/rc.starting && echo starting", timeout=30)[1].split()
-                done = openrc_settled(state) if state else waited > 10
+                           "test -e /run/openrc/rc.starting && echo starting", timeout=30)
+                state = out.split()
+                done = openrc_settled(state) if state else waited > 10 and code != 124
             if done:
                 if state == "degraded":
                     self.report["boot"] = "degraded"
@@ -1458,8 +1494,10 @@ def cmd_run(args):
         report = Drill(cfg, args).execute()
         signal.alarm(0)
         publish(cfg, report)
-    with contextlib.suppress(OSError):
+    try:
         print(json.dumps(report) if args.json else summary(report), flush=True)
+    except OSError:     # nobody reads any more: keep Python from failing again at exit
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     return exit_code(report)
 
 
@@ -1490,8 +1528,8 @@ def cmd_plan(args):
         if drill.source:
             drill.source.abort()
     need = sum(v["bytes"] for v in plan["volumes"].values())
-    print(f"guest {drill.report['guest']}, archive of {drill.date:%Y-%m-%d %H:%M}, "
-          f"{drill.report['archive_age_h']} hours old\n\nConfig of the clone:")
+    when = f"{drill.date:%Y-%m-%d %H:%M}, {drill.report['archive_age_h']} hours old" if drill.date else "unknown date"
+    print(f"guest {drill.report['guest']}, archive of {when}\n\nConfig of the clone:")
     for key, value in sorted({**plan["keep"], **plan["nets"]}.items()):
         print(f"  {key}: {value}")
     for key, vol in plan["volumes"].items():
@@ -1629,6 +1667,7 @@ def parser():
     plan = sub.add_parser("plan", help="show what a run would do; changes nothing")
     plan.add_argument("archive")
     plan.add_argument("--name", help="guest section to use, instead of the number in the file name")
+    plan.add_argument("--date", help="date of the archive when its name does not give it")
     plan.set_defaults(run=cmd_plan, sha256=None)
 
     run = sub.add_parser("run", help="drill one archive")
@@ -1641,7 +1680,7 @@ def parser():
     run.add_argument("--timeout", type=duration_arg, help='limit for the whole run, such as "2h"')
     run.add_argument("--sha256", type=sha256_arg, help="expected SHA-256 of the archive")
     run.add_argument("--size", type=int, help="expected size of the stream in bytes")
-    run.add_argument("--date", help="date of a streamed archive: ISO 8601, or a vzdump file name")
+    run.add_argument("--date", help="date of a stream or renamed file: ISO 8601, or a vzdump file name")
     run.set_defaults(run=cmd_run)
 
     sub.add_parser("status", help="last verdict per guest").set_defaults(run=cmd_status)
@@ -1663,10 +1702,10 @@ def main(argv):
             p.error("give exactly one of: an archive, --stdin, --next")
         if args.stdin and not args.name:
             p.error("--stdin needs --name")
-        if not args.stdin and (args.size is not None or args.date):
-            p.error("--size and --date are for --stdin")
-        if args.next and (args.name or args.sha256):
-            p.error("--name and --sha256 cannot be used with --next")
+        if not args.stdin and args.size is not None:
+            p.error("--size is for --stdin")
+        if args.next and (args.name or args.sha256 or args.date):
+            p.error("--name, --sha256 and --date cannot be used with --next")
     try:
         if args.command not in ("run", "cleanup") and os.path.exists(state_path()):
             say("warning: a run is in progress or did not finish; see: vzdrill cleanup")

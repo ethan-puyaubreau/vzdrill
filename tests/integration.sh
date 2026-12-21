@@ -58,6 +58,7 @@ E
     --swap 0 --cores 2 --net0 name=eth0,bridge=vztest0,ip=dhcp,ip6=auto
   pct create 990102 "$ALPINE" --hostname t-priv --unprivileged 0 --rootfs $STORAGE:0.5 --memory 256 --swap 0 \
     --net0 name=eth0,bridge=vztest0,ip=192.0.2.12/24
+  pct set 990102 --protection 1     # must not stop the cleanup of a clone
   pct start 990100; pct start 990101; sleep 10
   pct push 990100 $W/web /etc/init.d/web --perms 755; pct push 990100 $W/reply /usr/local/bin/reply --perms 755
   pct exec 990100 -- sh -c 'echo d2 > /data/data.db; touch -d "2020-01-01 00:00" /data/stale.db; rc-update add web; rc-service web start'
@@ -112,15 +113,15 @@ scenario() {
      after=$(sha256sum $W/bind/* ; ls -lA --full-time $W/bind)
      [ "$before" = "$after" ] && result "3 the host files did not change" ok || result 3 "host file changed" ;;
   4) cp "$A" $B; printf '\x5a\xa5\x5a\xa5' | dd of=$B bs=1 seek=2000000 conv=notrunc status=none
-     expect "4 damaged byte" FAIL 1 "bad archive" --name 990100 $B ;;
+     expect "4 damaged byte" FAIL 1 "bad archive" --name 990100 --date "$A" $B ;;
   4b) sha256sum "$D/vzdump-lxc-990102"*.zst > "$A.sha256"; expect "4b wrong SHA-256 file" FAIL 1 '"hash": "mismatch"' "$A"
      sha256sum "$A" > "$A.sha256"; expect "4b right SHA-256 file" PASS 0 '"hash": "verified"' "$A"; rm "$A.sha256" ;;
-  5) head -c 3000000 "$A" > $B; expect "5 truncated file" FAIL 1 "bad archive" --name 990100 $B ;;
+  5) head -c 3000000 "$A" > $B; expect "5 truncated file" FAIL 1 "bad archive" --name 990100 --date "$A" $B ;;
   5b) expect "5b stream shorter than --size" ERROR 2 "expected" --stdin --name 990100 --date "$A" --size "$(stat -c %s "$A")" < <(head -c 3000000 "$A") ;;
   5c) expect "5c whole stream" PASS 0 '"hash": "verified"' --stdin --name 990100 --date "$A" --size "$(stat -c %s "$A")" \
        --sha256 "$(sha256sum "$A" | cut -c1-64)" < <(cat "$A") ;;
   6) zstd -dcq "$A" > $W/v.tar; tar --delete -f $W/v.tar ./etc/runlevels/default/web; zstd -qf $W/v.tar -o $B; rm $W/v.tar
-     expect "6 service disabled" FAIL 1 "probe 1 (http)" --name 990100 $B ;;
+     expect "6 service disabled" FAIL 1 "probe 1 (http)" --name 990100 --date "$A" $B ;;
   7) expect "7 stale data" FAIL 1 "older than the archive" --name stale "$A" ;;
   8) expect "8 no probe" BOOTED 3 "not tested" --name none "$A" ;;
   9) (vz run --stdin --name 990100 --date "$A" < <(slow_stream) > /dev/null 2>&1) &
@@ -161,6 +162,7 @@ scenario() {
      CONFIG=$W/deaf.toml expect "14 PASS with a dead notification channel" PASS 2 "notify_error" "$(archive 990102)" ;;
   15) vz run --keep "$(archive 990102)" > /dev/null 2>&1; pct status 990000 | grep -q running && ! vz run "$A" > /dev/null 2>&1
      finish_kill "15 --keep, then cleanup" ;;
+  16) (expect "16 wrong SHA-256 on a protected guest" FAIL 1 "does not match" --sha256 "$(printf '0%.0s' {1..64})" "$(archive 990102)") ;;
   *) echo "no scenario $1"; exit 1 ;;
   esac
 }
@@ -174,7 +176,7 @@ finish_kill() {
 
 clean() {
   vz cleanup --apply
-  for i in 990100 990101 990102; do pct stop $i; pct destroy $i; rm -rf /var/lib/lxc/$i; done
+  for i in 990100 990101 990102; do pct stop $i; pct set $i --protection 0; pct destroy $i; rm -rf /var/lib/lxc/$i; done
   ip link del vztest0; rm -rf $W /var/lib/vzdrill /run/vzdrill.lock
 }
 

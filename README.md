@@ -92,7 +92,7 @@ ssh node vzdrill run --stdin --name 131 --date $f --size $(stat -c %s $f) < $f
 ```
 
 `--size` lets vzdrill tell a cut connection (`ERROR`) from a truncated archive (`FAIL`). `--date` accepts a vzdump file
-name or an ISO 8601 date, and is required by `max_age` and `fresh`. The dates in vzdump names are read in the time zone
+name or an ISO 8601 date, and is required by `max_age` and `fresh`, also for a file that was renamed. The dates in vzdump names are read in the time zone
 of the node that runs vzdrill.
 
 For a file, vzdrill checks `<archive>.sha256` when it exists. An uncompressed archive has no checksum of its own:
