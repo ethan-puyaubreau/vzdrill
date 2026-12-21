@@ -7,6 +7,7 @@ invariants S1 to S9 that the comments refer to.
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fcntl
 import fnmatch
 import glob
@@ -735,6 +736,8 @@ def bridge_exists(name):
 
 def bridge_create(name):
     must("ip", "link", "add", name, "type", "bridge")
+    # udev applies the sysctl.d defaults to a new interface a moment later: let it finish first.
+    sh("udevadm", "settle", "--timeout=30")
     for key, value in BRIDGE_SYSCTL.items():
         with open("/proc/sys/net/" + key.format(name), "w") as f:
             f.write(value)
@@ -810,14 +813,16 @@ def tcp_answers(targets, ports=(22, 8006), wait=2):
         for number in ports:
             s = socket.socket(socket.AF_INET6 if ":" in target else socket.AF_INET)
             s.setblocking(False)
-            with contextlib.suppress(OSError):
-                s.connect_ex((target, number))
-            socks[s] = target
+            # Connected, refused, or still trying. Without a route the call fails at once.
+            if s.connect_ex((target, number)) in (0, errno.ECONNREFUSED, errno.EINPROGRESS):
+                socks[s] = target
+            else:
+                s.close()
     time.sleep(wait)
     found = set()
     for s in select.select([], list(socks), [], 0)[1]:
         # A refused connection is an answer too: the packet arrived somewhere.
-        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (0, 111):
+        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (0, errno.ECONNREFUSED):
             found.add(socks[s])
     for s in socks:
         s.close()

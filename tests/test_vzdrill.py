@@ -336,6 +336,16 @@ class Probes(unittest.TestCase):
             with self.assertRaises(OSError):
                 v.net_probe({"type": "tcp", "host": "127.0.0.1", "port": s.getsockname()[1]})
 
+    def test_tcp_answers(self):
+        port = self.serve(b"")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            refused = s.getsockname()[1]
+        self.assertEqual(v.tcp_answers(["127.0.0.1"], [port], 0.2), {"127.0.0.1"})
+        self.assertEqual(v.tcp_answers(["127.0.0.1"], [refused], 0.2), {"127.0.0.1"})
+        with mock.patch.object(socket.socket, "connect_ex", return_value=101):     # no route
+            self.assertEqual(v.tcp_answers(["192.0.2.1"], [22], 0), set())
+
     def test_exec_and_fresh(self):
         probe = {"expect_output": "ok"}
         self.assertIsNone(v.exec_problem(probe, 0, "ok\n", ""))
