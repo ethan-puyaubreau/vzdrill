@@ -1041,8 +1041,8 @@ def history():
     for line in read(f"{STATE_DIR}/history.jsonl", "").splitlines():
         with contextlib.suppress(ValueError, KeyError, TypeError):
             entry = json.loads(line)
-            entry["guest"], entry["verdict"], entry["time"] + 0
-            out.append(entry)
+            if isinstance(entry["guest"], str) and entry["verdict"] in EXIT and entry["time"] > 0:
+                out.append(entry)
     return out
 
 
@@ -1163,6 +1163,10 @@ class Drill:
 
     def open(self):
         args, report = self.args, self.report
+        if args.next:       # here, so that a missing backup disk is reported like any other error
+            args.archive = next_archive(archives(self.cfg), last_runs(history()))
+            if not args.archive:
+                raise error("no container archive in archive_dirs")
         if args.stdin:
             self.fd, self.expected = 0, (args.sha256 or "").lower() or None
             report["archive"] = "stdin"
@@ -1355,8 +1359,15 @@ class Drill:
                 elif probe["type"] == "exec":
                     problem = exec_problem(probe, *sh("pct", "exec", vmid, "--", *probe["command"], timeout=left))
                 else:
-                    problem = in_guest_net(pid, {"mode": "probe", "probe": probe})["problem"]
+                    try:
+                        problem = in_guest_net(pid, {"mode": "probe", "probe": probe})["problem"]
+                    except Stop:
+                        if os.path.exists(f"/proc/{pid}"):
+                            raise
+                        problem = "the guest stopped"
                 Interrupts.check()
+                if not os.path.exists(f"/proc/{pid}"):
+                    raise Stop("FAIL", f"the guest stopped during probe {i + 1} ({probe['type']})")
                 if problem:
                     result["problem"] = problem
                     if probe["type"] == "fresh":        # the archive will not change
@@ -1439,12 +1450,9 @@ def cmd_run(args):
     cfg = None
     with drill_lock():
         cfg = load_config(args.config)
-        if args.next:
-            args.archive = next_archive(archives(cfg), last_runs(history()))
-            if not args.archive:
-                raise error("no container archive in archive_dirs")
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
-            signal.signal(number, Interrupts.handler)
+            if signal.getsignal(number) != signal.SIG_IGN:      # nohup
+                signal.signal(number, Interrupts.handler)
         if args.timeout:
             signal.alarm(args.timeout)
         report = Drill(cfg, args).execute()
@@ -1473,7 +1481,7 @@ def summary(r):
 
 def cmd_plan(args):
     cfg = load_config(args.config)
-    args.stdin, args.keep, args.size = False, False, None
+    args.stdin, args.next, args.keep, args.size = False, False, False, None
     drill = Drill(cfg, args)
     drill.open()
     try:
@@ -1666,6 +1674,9 @@ def main(argv):
     except Stop as e:
         say(f"{e.verdict}: {e.detail}" + (f"\n{e.output}" if e.output else ""))
         return EXIT[e.verdict]
+    except Exception as e:      # Python would exit with 1, which means FAIL here
+        say(f"ERROR: internal error: {type(e).__name__}: {e}")
+        return 2
 
 
 if __name__ == "__main__":

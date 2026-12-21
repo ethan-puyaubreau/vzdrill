@@ -401,6 +401,25 @@ class Reports(unittest.TestCase):
             report = v.Drill({}, mock.Mock(name="args")).execute()
         self.assertEqual(report["verdict"], "ERROR")
 
+    def test_a_crash_never_exits_with_the_code_of_fail(self):
+        with mock.patch.object(v, "load_config", side_effect=PermissionError("x")), mock.patch.object(v, "say"):
+            self.assertEqual(v.main(["status"]), 2)
+
+    def test_next_without_its_disk_is_reported(self):
+        cfg = v.parse_config('storage = "s"\narchive_dirs = ["/nonexistent"]')
+        args = v.parser().parse_args(["run", "--next"])
+        report = v.Drill(cfg, args).execute()
+        self.assertEqual(report["verdict"], "ERROR")
+        self.assertIn("cannot list", report["detail"])
+        json.dumps(report)
+
+    def test_history_skips_what_it_cannot_use(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(v, "STATE_DIR", folder):
+            with open(folder + "/history.jsonl", "w") as f:
+                f.write('{"guest": null, "verdict": "ERROR", "time": 1}\nnot json\n{"guest": "1"}\n'
+                        '{"guest": "1", "verdict": "PASS", "time": 5}\n')
+            self.assertEqual([e["time"] for e in v.history()], [5])
+
     def test_a_bug_is_an_error(self):
         with mock.patch.object(v.Drill, "drill", side_effect=KeyError("x")):
             self.assertEqual(v.Drill({}, mock.Mock()).execute()["verdict"], "ERROR")
