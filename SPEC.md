@@ -1,7 +1,8 @@
-# vzdrill: specification (draft 1, target v0.1.0)
+# vzdrill: specification (target v0.1.0)
 
-Status: **spec only, no code yet.** `[?]` marks what is still to be proven or decided (section 16).
-Decisions in this draft are proposals until the author approves them.
+Status: **approved and implemented for containers, not released.** Section 16 has the answers to the questions of the
+first draft, and section 18 what changed since. `[?]` marks what is still open. The results of the tests are in
+[docs/integration.md](docs/integration.md); what is missing for v0.1.0 is in section 15.
 
 ![vzdrill, from archive to verdict](docs/vzdrill.svg)
 
@@ -57,6 +58,8 @@ Read in the sources of `pve-container` 6.1.29 (PVE 9.3):
 | `hookscript`, `dev[n]` and `features` come back | Host scripts run when the clone starts |
 | `netN` comes back with the same bridge and IP | **Duplicate IP** with the running original |
 | `onboot` comes back | The clone starts again after a reboot |
+| `--unique 1` replaces the `--netN` given on the command line with the archived one | The clone is **back on the original bridge with the original IP**: never used here |
+| The description is written at the end of the restore only | A guest left by a killed restore carries no marker (S6) |
 | When `--rootfs` is given, `mpN` are not recovered | This is the safe path, and the one used here |
 | Restore from stdin passes no compression option to `tar`, and cannot read the config first | vzdrill decompresses and reads the config itself |
 
@@ -71,11 +74,13 @@ Each one has a test (section 14). A violated invariant ends the run with `ERROR`
 - **S2. Configuration by allowlist.** The clone's config is rebuilt from known-safe keys. Unknown keys are dropped
   and listed in the report. A blocklist would miss the next Proxmox option.
 - **S3. No host path or device.** No bind mount, `dev[n]`, raw `lxc.*` or `hookscript` in the final config.
-- **S4. No way out.** The guest is attached only to a bridge with no uplink, no address and IPv6 disabled. This is
-  checked before start, and tested from inside after start.
+- **S4. No way out.** The guest is attached only to a bridge with no uplink, no address and IPv6 disabled, on which the
+  node does not answer ARP and does not forward (section 9). This is checked before start, and tested from inside after
+  start.
 - **S5. No surprise restart.** `onboot=0`, no HA, no `startup`.
 - **S6. Destroy only what we made.** Destruction needs all three: VMID in range, run id in the guest description,
-  same run id in the local state file. `--destroy-unreferenced-disks` is never used.
+  same run id in the local state file. `--destroy-unreferenced-disks` is never used. One exception, for a restore that was
+  killed before Proxmox wrote the description: see section 11.
 - **S7. Do not starve the host.** Refuse if free memory or storage would fall under the configured reserve.
 - **S8. One at a time.** A lock of our own, and no start while a `vzdump` job holds its lock on the node. The
   `vzdump` lock file always exists: what counts is whether it is held.
@@ -91,7 +96,7 @@ for that guest.
 vzdrill plan   <archive>            show the config, what is dropped, the space needed; changes nothing
 vzdrill run    <archive>            drill one archive
 vzdrill run    --stdin --name 131   drill a stream (--name selects the [guest.131] section)
-vzdrill run    --next               newest archive of the guest whose last PASS is the oldest
+vzdrill run    --next               newest archive of the guest never drilled, or drilled longest ago
 vzdrill status                      last verdict per guest, its age, and guests never drilled
 vzdrill cleanup [--apply]           list leftovers from interrupted runs; --apply destroys them (S6)
 vzdrill doctor                      check node, bridge, storage, range, probes config
@@ -167,7 +172,7 @@ An unknown key is an error, not a warning: a typo in a probe must not turn into 
 | 3 | Read `pct.conf` from the first members, keep those bytes to replay them | `ERROR` |
 | 4 | Build the plan: archive age, allowlist, sizes, memory, refusals | `SKIPPED`; `FAIL` if older than `max_age` |
 | 5 | Create the bridge, check S4 | `ERROR` |
-| 6 | `pct restore <vmid> -` with explicit volumes, network, `--unique 1`, `--onboot 0` and the marker | see 7.1 |
+| 6 | `pct restore <vmid> -` with explicit volumes, network with new MAC addresses, `--onboot 0` and the marker | see 7.1 |
 | 7 | Compare the hash with `<archive>.sha256` when present, or `--sha256` | `FAIL` |
 | 8 | Rewrite the config from the allowlist, read it back, check S2, S3 and S5 | `ERROR` |
 | 9 | Start; wait for init to settle | `FAIL` |
@@ -223,8 +228,9 @@ Templates are `SKIPPED`.
 `tcp` and `http` enter the network namespace with `nsenter`: nothing is needed in the guest, and services bound to its
 own address are reachable. `exec` takes a list, never a shell string.
 
-`fresh` compares against the state **before** the clone started: the file times are read at step 8, on the stopped
-guest. Otherwise the service would touch its files at start and make stale data look recent.
+`fresh` compares against the state **before** the clone started: the file times are read in the tar headers while the
+archive goes through, at step 6. Otherwise the service would touch its files at start and make stale data look recent.
+`path` is therefore the real path in the archive, without symbolic links; `*` also matches `/`.
 
 **Expected limit:** a service that needs the Internet or another guest at startup may fail in the sandbox although its
 backup is good. Use a probe that tests the data (`exec`, `fresh`) for those.
@@ -232,11 +238,23 @@ backup is good. Use a probe that tests the data (`exec`, `fresh`) for those.
 ## 9. Isolation details
 
 The bridge is created at run time with `ip link`, never in `/etc/network/interfaces`. Before start vzdrill checks:
-no member other than ours, no IPv4 or IPv6 address, `disable_ipv6=1`. Without the last one, the node's link-local
-address would let the clone talk to the node.
+no member other than ours, nothing on top of it, no IPv4 or IPv6 address, and these settings:
 
-After start, from the guest's network, a connection to each of the node's own addresses and to its default gateway must
-fail. One success stops the guest at once and gives `ERROR`.
+| Setting on the bridge | Without it |
+|---|---|
+| `disable_ipv6=1` | The node's link-local address lets the clone talk to the node |
+| `arp_ignore=8` | Linux answers ARP on every interface for all the addresses of the node |
+| `rp_filter=1` | With `rp_filter=0` on the node, packets of the clone are accepted, and routed to the LAN |
+| `forwarding=0` | Same: a second barrier |
+
+A bridge without an address is thus not isolated by itself: in a test with `rp_filter=0`, a packet of the clone reached
+the LAN. The Proxmox default of 2 prevents it, but some setups change it. udev applies the `sysctl.d` defaults to a new
+interface shortly after its creation, so vzdrill waits for udev before it writes these settings. They are checked after the
+bridge is made, before the start and after it. A bridge that already exists is checked, never changed or removed.
+
+After start, from the guest's network, each of the node's own addresses and its gateways, and the gateways of the guest,
+must stay silent: no answer to ARP on any interface, even when the guest has no address, and no answer to TCP on ports 22
+and 8006, where a refusal counts as an answer. One answer stops the guest at once and gives `ERROR`.
 
 ## 10. State, report, metrics
 
@@ -266,11 +284,18 @@ unless it was already 1. `notify-test` exists so that a dead channel is found be
 | Ctrl-C or SIGTERM | Normal cleanup, verdict `ERROR` |
 | Stream cut | The partial guest is removed; verdict `ERROR`, not `FAIL` |
 | Kill -9 or power loss | The guest may stay, with `onboot=0`. The next command prints a warning, and `run` refuses until `cleanup --apply` |
+| Killed during the restore | The guest has a lock but no marker yet, and its volumes are not in its config. See below |
 | Marker or state file missing | vzdrill does not destroy; it prints the VMID and the manual command |
+
+While Proxmox restores, the config of the guest holds only `lock: create` and, on recent versions, an identity in `meta`.
+When the state file says that the run stopped there, a guest with nothing else in its config, and with the identity noted
+at the start, counts as ours. Its volumes are found by VMID on the configured storage: vzdrill only picks a VMID that has no
+volume there, so these are ours too.
 
 A cut stream and a truncated file look alike in a tar. A file is `FAIL`. For a stream, the caller can pass `--size`:
 fewer bytes than announced is `ERROR`; the right number of bytes with a broken tar is `FAIL`. Without `--size`, a stream
-that ends early is `ERROR`, because the cause is unknown.
+that ends early is `ERROR`, because the cause is unknown. If the decompressor gives up while more data is still coming,
+the stream was not cut, and the verdict is `FAIL`.
 
 ## 12. Deployment
 
@@ -313,31 +338,52 @@ snapshots); size and memory rules; config errors; verdict table; replay of the c
 | 12 | Storage too small | `SKIPPED`, before any write |
 | 13 | Debian and Alpine guests, privileged with and without the flag | As specified |
 
+`tests/integration.sh` runs them, with a few more: SHA-256, streams, SIGTERM, `--keep`, a dead notification channel.
+
 **Release gate:** all of these on PVE 8 and PVE 9, and seven nights in a row on the author's lab.
 
 ## 15. Milestones
 
-| Step | Content | Done when |
-|---|---|---|
-| M0 | Throwaway spike on the lab: streamed restore, config rewrite, bridge, `nsenter` | The M0 questions below are answered |
-| M1 | `plan`, `doctor`, allowlist, unit tests | Hostile configs are all refused or cleaned |
-| M2 | `run`, `cleanup`, scenarios 1 to 13 | All green on PVE 9 |
-| M3 | `--next`, `status`, metrics, notification, PVE 8 | Seven nights unattended |
-| M4 | README, examples, demo recording, public v0.1.0 | A stranger succeeds from the README alone |
+| Step | Content | Done when | State |
+|---|---|---|---|
+| M0 | Throwaway spike on the lab: streamed restore, config rewrite, bridge, `nsenter` | The M0 questions below are answered | Done |
+| M1 | `plan`, `doctor`, allowlist, unit tests | Hostile configs are all refused or cleaned | Done |
+| M2 | `run`, `cleanup`, scenarios 1 to 13 | All green on PVE 9 | Done, on a nested PVE 9.3 |
+| M3 | `--next`, `status`, metrics, notification, PVE 8 | Seven nights unattended | Code done; **no test on PVE 8, no unattended nights** |
+| M4 | README, examples, demo recording, public v0.1.0 | A stranger succeeds from the README alone | README and examples done; **no recording, not tried by a stranger, not released** |
 
-## 16. Risks and open questions
+## 16. Answers and open questions
 
-- `[?]` Does a guest start cleanly after its config was rewritten outside `pct set`? M0.
-- `[?]` Does `pct start` accept a bridge that exists only at run time? The code reads `/sys/class/net`, so it should. M0.
-- `[?]` Reliable "init has settled" signal on Alpine (OpenRC). M0.
-- `[?]` Which reading of the file times for `fresh` on a stopped guest: `pct mount`, or the tar headers during the
-  restore? M0.
+- **Does a guest start cleanly after its config was rewritten outside `pct set`?** Yes. The file is written under a
+  temporary name in `/etc/pve/lxc` and renamed, as Proxmox does.
+- **Does `pct start` accept a bridge that exists only at run time?** Yes.
+- **"Init has settled" on Alpine (OpenRC)?** `/run/openrc/softlevel` holds the runlevel, and `/run/openrc/rc.starting` exists
+  during a change. Settled means a runlevel other than `sysinit` and `boot`, without that file. With systemd,
+  `systemctl is-system-running` says `running` or `degraded`. With any other init, staying alive for ten seconds is
+  all that can be seen.
+- **File times for `fresh`: `pct mount` or the tar headers?** The tar headers. vzdrill reads the tar anyway to detect a
+  truncated one, and it avoids following links of the guest on the node.
 - `[?]` Reading the config from a streamed VMA, and the wording for a VM without a probe. v0.2.
+- `[?]` Behaviour on PVE 8. Its containers have no identity in `meta`; the code allows for it, but nothing was run.
 - **Proxmox may change its restore behaviour.** The final config is read back and checked at each run, so a change gives
   `ERROR`, not a silent leak.
 - **Competition.** A PBS project could add `vzdump` support. The simple scope and off-node streams are the difference.
 
 ## 17. Repository
 
-Public, generic, in English, MIT licence `[?]`. No hostname, address, guest name or topology from the author's
+Public, generic, in English, MIT licence. No hostname, address, guest name or topology from the author's
 infrastructure. Real configuration and notes live in a private folder outside the repository.
+
+## 18. Changes since the approved draft
+
+| Change | Why |
+|---|---|
+| No `--unique 1`; vzdrill gives each interface a new MAC address itself | It brings the original bridge and address back (section 3) |
+| Three more settings on the bridge, and a wait for udev | A bridge without an address leaks when the node has `rp_filter=0` (section 9) |
+| A guest without a marker can be removed after a killed restore | Proxmox writes the marker last; scenario 9 cannot pass otherwise (section 11) |
+| `--next` orders by last run, not by last `PASS` | A guest that keeps failing, or that has no probe, has the oldest `PASS` for ever: it would take every night |
+| `fresh` reads the tar headers | See section 16 |
+| Orphaned `pct restore` processes are waited for in `cleanup` | When only vzdrill is killed, Proxmox removes the partial guest by itself |
+| `--protection 0` at the restore | An archived `protection: 1` comes back with the restore and would forbid the cleanup |
+| The `vzdump` lock is tested again before the config is rewritten and before the start | A job for all guests can begin during a long restore, and take the clone |
+| `--date` also for files; no fallback to the time of the file | A copy that does not keep times would make an old backup look recent |
