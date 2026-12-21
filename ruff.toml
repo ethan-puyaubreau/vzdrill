@@ -1,0 +1,4 @@
+line-length = 120
+extend-include = ["vzdrill"]
+[lint]
+select = ["E", "F", "W", "B", "UP"]
