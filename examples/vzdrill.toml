@@ -1,0 +1,39 @@
+# /etc/vzdrill.toml: only "storage" is required, the other values below are the defaults
+# unless a comment says otherwise. An unknown key is an error.
+
+storage       = "local-lvm"            # where clones are created
+vmid_range    = [990000, 990099]
+archive_dirs  = ["/mnt/backup/dump"]   # used by --next and status; default: none
+bridge        = "vzdrill0"             # created for each run, then removed
+memory_reserve_mb = 2048
+storage_reserve_percent = 10
+boot_timeout  = "180s"
+probe_timeout = "300s"                 # total time for the probes to become green
+
+# Both are off by default.
+# notify       = ["/usr/local/bin/my-notify"]   # receives the JSON report on stdin
+# metrics_file = "/var/lib/prometheus/node-exporter/vzdrill.prom"
+notify_on     = ["FAIL", "ERROR"]
+
+[guest.131]
+max_age = "48h"                        # FAIL if the archive is older than this
+[[guest.131.probe]]
+type = "http"
+url  = "http://127.0.0.1:8080/health"
+expect_status = 200
+expect_body   = "ok"                   # text that the body must contain
+
+[guest.106]
+allow_privileged = false
+memory_mb = 1024                       # lower than the original if needed
+[[guest.106.probe]]
+type = "tcp"
+port = 5432
+[[guest.106.probe]]
+type = "fresh"                         # proves the data is recent, not only present
+path = "/var/lib/app/data.db"          # real path in the archive; * also matches /
+within = "36h"                         # compared with the archive date, not with today
+[[guest.106.probe]]
+type = "exec"
+command = ["sqlite3", "/var/lib/app/data.db", "PRAGMA integrity_check;"]
+expect_output = "ok"                   # the whole output, without surrounding spaces

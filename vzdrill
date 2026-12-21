@@ -1,0 +1,1667 @@
+#!/usr/bin/env python3
+"""vzdrill: restore-test plain vzdump archives in a network with no way out.
+
+Single file, standard library only, Python 3.11+. See SPEC.md for the design and the safety
+invariants S1 to S9 that the comments refer to.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import fnmatch
+import glob
+import hashlib
+import http.client
+import ipaddress
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import tomllib
+import urllib.parse
+
+VERSION = "0.1.0-dev"
+CONFIG = "/etc/vzdrill.toml"
+STATE_DIR = "/var/lib/vzdrill"
+LOCK = "/run/vzdrill.lock"
+VZDUMP_LOCK = "/var/run/vzdump.lock"
+PVE = "/etc/pve"
+CONFIG_MEMBERS = 16     # pct.conf must be among the first members of the archive
+CHUNK = 1 << 20
+GIB = 1 << 30
+TAG = "vzdrill"
+EXIT = {"PASS": 0, "FAIL": 1, "ERROR": 2, "BOOTED": 3, "SKIPPED": 4}
+ENV = {**os.environ, "LC_ALL": "C",
+       "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+
+
+class Stop(Exception):
+    """End of a drill with a verdict other than PASS or BOOTED."""
+
+    def __init__(self, verdict, detail, output=""):
+        super().__init__(detail)
+        self.verdict, self.detail, self.output = verdict, detail, output
+
+
+def error(detail, output=""):
+    return Stop("ERROR", detail, output)
+
+
+def say(*args):
+    # A vanished terminal or ssh session must never prevent the cleanup.
+    with contextlib.suppress(OSError):
+        print(*args, file=sys.stderr, flush=True)
+
+
+# --- signals: raised only where stopping is safe, otherwise noted for the next checkpoint ---
+
+class Interrupts:
+    pending = None
+    armed = False
+
+    @classmethod
+    def handler(cls, number, _frame):
+        cls.pending = "timeout" if number == signal.SIGALRM else signal.Signals(number).name
+        if cls.armed:
+            cls.armed = False
+            raise error(f"interrupted ({cls.pending})")
+
+    @classmethod
+    def check(cls):
+        if cls.pending:
+            raise error(f"interrupted ({cls.pending})")
+
+    @classmethod
+    @contextlib.contextmanager
+    def allowed(cls):
+        cls.armed = True
+        try:
+            cls.check()
+            yield
+        finally:
+            cls.armed = False
+
+
+def pause(seconds):
+    with Interrupts.allowed():
+        time.sleep(seconds)
+
+
+# --- running commands ---
+
+def sh(*cmd, timeout=120, data=None):
+    """Run a command to its end. Returns (exit code, stdout, stderr); 124 means timeout."""
+    try:
+        # A session of its own: Ctrl-C must reach vzdrill, not a half-done pct.
+        p = subprocess.run([str(c) for c in cmd], env=ENV, timeout=timeout, capture_output=True,
+                           start_new_session=True,
+                           **({"input": data} if data is not None else {"stdin": subprocess.DEVNULL}))
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout:.0f} s"
+    except OSError as e:
+        return 127, "", str(e)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def must(*cmd, **kw):
+    rc, out, err = sh(*cmd, **kw)
+    if rc:
+        raise error(f"{' '.join(map(str, cmd[:3]))} failed with code {rc}", tail(err or out))
+    return out
+
+
+def tail(text, limit=4000):
+    return text.strip()[-limit:]
+
+
+def read(path, default=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def write_atomic(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+
+
+# --- configuration file ---
+
+def duration(text):
+    m = re.fullmatch(r"(\d+)([smhd])", text) if isinstance(text, str) else None
+    if not m:
+        raise ValueError('expected a duration such as "90s", "15m", "36h" or "7d"')
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def kind(cls):
+    def check(value):
+        if not isinstance(value, cls) or (cls is int and isinstance(value, bool)):
+            raise ValueError(f"expected {cls.__name__}")
+        if cls is int and value < 0:
+            raise ValueError("must not be negative")
+        return value
+    return check
+
+
+def strings(value):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise ValueError("expected a non-empty list of strings")
+    return value
+
+
+def vmid_range(value):
+    if (not isinstance(value, list) or len(value) != 2 or not all(type(v) is int for v in value)
+            or not 100 <= value[0] <= value[1] <= 999999999):
+        raise ValueError("expected [first, last] with 100 <= first <= last")
+    return value
+
+
+def verdicts(value):
+    if not isinstance(value, list) or not set(value) <= set(EXIT):
+        raise ValueError(f"expected a list of {', '.join(EXIT)}")
+    return value
+
+
+def ifname(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,14}", value):
+        raise ValueError("not a valid interface name")
+    return value
+
+
+def port(value):
+    if type(value) is not int or not 0 < value < 65536:
+        raise ValueError("expected a port number")
+    return value
+
+
+def url(value):
+    u = urllib.parse.urlsplit(kind(str)(value))
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("expected an http or https URL")
+    if u.port == 0:     # reading the port raises ValueError when it is not a number
+        raise ValueError("expected a port number")
+    return value
+
+
+def percent(value):
+    if kind(int)(value) > 99:
+        raise ValueError("expected 0 to 99")
+    return value
+
+
+REQUIRED = object()
+SETTINGS = {
+    "storage": (kind(str), REQUIRED),
+    "vmid_range": (vmid_range, [990000, 990099]),
+    "archive_dirs": (strings, []),
+    "bridge": (ifname, "vzdrill0"),
+    "memory_reserve_mb": (kind(int), 2048),
+    "storage_reserve_percent": (percent, 10),
+    "boot_timeout": (duration, 180),
+    "probe_timeout": (duration, 300),
+    "notify": (strings, None),
+    "notify_on": (verdicts, ["FAIL", "ERROR"]),
+    "metrics_file": (kind(str), None),
+}
+GUEST_SETTINGS = {
+    "max_age": (duration, None),
+    "allow_privileged": (kind(bool), False),
+    "memory_mb": (kind(int), None),
+}
+PROBES = {
+    "tcp": {"host": (kind(str), "127.0.0.1"), "port": (port, REQUIRED)},
+    "http": {"url": (url, REQUIRED), "expect_status": (kind(int), 200),
+             "expect_body": (kind(str), None)},
+    "exec": {"command": (strings, REQUIRED), "expect_output": (kind(str), None)},
+    "fresh": {"path": (kind(str), REQUIRED), "within": (duration, REQUIRED)},
+}
+
+
+def checked(table, schema, where):
+    # An unknown key is an error: a typo must not turn into a weaker test.
+    if not isinstance(table, dict):
+        raise error(f"config: {where or 'file'} must be a table")
+    unknown = sorted(set(table) - set(schema))
+    if unknown:
+        raise error(f"config: unknown key {where}{unknown[0]}")
+    out = {}
+    for key, (check, default) in schema.items():
+        if key in table:
+            try:
+                out[key] = check(table[key])
+            except ValueError as e:
+                raise error(f"config: {where}{key}: {e}") from None
+        elif default is REQUIRED:
+            raise error(f"config: {where}{key} is missing")
+        else:
+            out[key] = default
+    return out
+
+
+def parse_config(text):
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise error(f"config: {e}") from None
+    guests = raw.pop("guest", {})
+    if not isinstance(guests, dict):
+        raise error("config: guest must be a table")
+    cfg = checked(raw, SETTINGS, "")
+    cfg["guest"] = {}
+    for name, table in guests.items():
+        where = f"guest.{name}."
+        if not isinstance(table, dict):
+            raise error(f"config: guest.{name} must be a table")
+        table = dict(table)
+        probes = table.pop("probe", [])
+        if not isinstance(probes, list):
+            raise error(f"config: use [[guest.{name}.probe]], with double brackets")
+        guest = checked(table, GUEST_SETTINGS, where)
+        guest["probe"] = []
+        for i, probe in enumerate(probes):
+            probe = dict(probe) if isinstance(probe, dict) else {}
+            ptype = probe.pop("type", None)
+            if not isinstance(ptype, str) or ptype not in PROBES:
+                raise error(f"config: {where}probe {i + 1}: type must be one of {', '.join(PROBES)}")
+            guest["probe"].append({"type": ptype,
+                                   **checked(probe, PROBES[ptype], f"{where}probe {i + 1}: ")})
+        cfg["guest"][name] = guest
+    return cfg
+
+
+def load_config(path):
+    text = read(path)
+    if text is None:
+        raise error(f"config: cannot read {path}")
+    return parse_config(text)
+
+
+def guest_config(cfg, name):
+    return cfg["guest"].get(name) or {**{k: d for k, (_, d) in GUEST_SETTINGS.items()}, "probe": []}
+
+
+# --- container configuration: parsing, and the allowlist (S2, S3, S5) ---
+
+IDMAP_DEFAULT = {"u 0 100000 65536", "g 0 100000 65536"}
+TEXT = r"[^\x00-\x1f\x7f]+"
+SIMPLE = {      # key: accepted values; anything else is dropped
+    "arch": r"[a-z0-9]+", "ostype": r"[a-z0-9]+", "hostname": r"[a-zA-Z0-9.-]+",
+    "cores": r"\d+", "cpulimit": r"\d+(\.\d+)?", "memory": r"\d+", "swap": r"\d+",
+    "unprivileged": r"[01]", "cmode": r"shell|console|tty", "tty": r"\d+", "entrypoint": TEXT,
+}
+REWRITTEN = {"onboot", "tags", "description"}
+
+
+def parse_conf(raw):
+    """Main section of a pct.conf as (dict, raw lxc entries, lines that are not understood)."""
+    conf, lxc, odd = {}, [], []
+    for line in raw.split("\n"):
+        if re.match(r"\[", line):      # snapshots and pending changes
+            break
+        if not line.strip() or line.startswith("#"):
+            continue
+        if m := re.match(r"(lxc\.[a-z0-9_.-]+)(?::|\s*=)\s*(.*?)\s*$", line):
+            lxc.append((m[1], m[2]))
+        elif m := re.match(r"([a-z][a-z_]*\d*):\s*(.+?)\s*$", line):
+            conf[m[1]] = m[2]
+        else:
+            odd.append(line)
+    return conf, lxc, odd
+
+
+def props(value, default):
+    out = {}
+    for part in value.split(","):
+        key, sep, val = part.partition("=")
+        if sep:
+            out[key.strip()] = val.strip()
+        elif part.strip():
+            out[default] = part.strip()
+    return out
+
+
+def size_bytes(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)", text or "")
+    size = int(float(m[1]) * 1024 ** " KMGT".index(m[2] or " ")) if m else 0
+    if size <= 0:
+        raise error(f"unknown volume size '{text}'")
+    return size
+
+
+def human(n):
+    return f"{n / GIB:.2f} GiB"
+
+
+def safe_path(path):
+    return bool(re.fullmatch(r"/[^\x00-\x1f\x7f,]+", path)) and ".." not in path.split("/")
+
+
+def drill_net(index, value, bridge, mac):
+    """A network interface moved to the drill bridge. Never copies the bridge, VLAN or MAC."""
+    p = props(value, "name")
+    name = p.get("name", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name):
+        name = f"eth{index}"
+    out = [f"name={name}", f"bridge={bridge}", f"hwaddr={mac}"]
+    if p.get("host-managed") == "1":
+        out.append("host-managed=1")
+    for ip_key, gw_key, version in (("ip", "gw", 4), ("ip6", "gw6", 6)):
+        ip = p.get(ip_key, "manual")
+        if ip == "dhcp" and version == 4:
+            # No server will answer: a fixed documentation address avoids a long wait.
+            out.append(f"ip=198.51.100.{10 + index}/24")
+            continue
+        try:
+            if ipaddress.ip_interface(ip).version == version:
+                out.append(f"{ip_key}={ip}")
+                if ipaddress.ip_address(p[gw_key]).version == version:
+                    out.append(f"{gw_key}={p[gw_key]}")
+        except (KeyError, ValueError):
+            pass        # manual, auto, dhcp for IPv6, or no gateway
+    return ",".join(out + ["type=veth"])
+
+
+def new_mac():
+    return ":".join(f"{b:02X}" for b in bytes([0x02]) + secrets.token_bytes(5))
+
+
+def build_plan(raw, guest, bridge):
+    conf, lxc, odd = parse_conf(raw)
+    keep, dropped, missing = {}, [], []
+    plan = {"keep": keep, "env": [], "nets": {}, "volumes": {}, "dropped": dropped,
+            "not_in_backup": missing, "refused": None}
+    refuse = []
+    for key, value in conf.items():
+        if key in SIMPLE:
+            if re.fullmatch(SIMPLE[key], value):
+                keep[key] = value
+            else:
+                dropped.append(f"{key} (unexpected value)")
+        elif key == "features":
+            wanted = props(value, "?")
+            kept = [f"{k}=1" for k in ("nesting", "keyctl") if wanted.pop(k, "0") == "1"]
+            if kept:
+                keep[key] = ",".join(kept)
+            dropped += [f"features.{k}" for k in sorted(wanted)]
+        elif key == "env":
+            plan["env"] += [v for v in value.split("\0") if re.fullmatch(TEXT, v)]
+        elif re.fullmatch(r"net\d+", key):
+            plan["nets"][key] = drill_net(int(key[3:]), value, bridge, new_mac())
+        elif key == "rootfs" or re.fullmatch(r"mp\d+", key):
+            p = props(value, "volume")
+            volume, mp = p.get("volume", ""), p.get("mp", "")
+            if key != "rootfs" and (volume.startswith("/") or p.get("backup") != "1"):
+                missing.append(f"{key} {mp or '?'}")    # bind, device, or not selected
+                continue
+            if key == "rootfs" and volume.startswith("/"):
+                refuse.append("the root filesystem is a host path")
+                continue
+            if key != "rootfs" and not safe_path(mp):
+                raise error(f"{key}: unexpected mount path")
+            options = [f"mp={mp}"] if key != "rootfs" else []
+            options += [f"{k}={p[k]}" for k, rx in (("acl", "[01]"), ("ro", "[01]"),
+                        ("mountoptions", "[a-z;]+")) if re.fullmatch(rx, p.get(k, ""))]
+            if key != "rootfs":
+                options.append("backup=1")
+            plan["volumes"][key] = {"bytes": size_bytes(p.get("size")), "options": options}
+        elif key == "template":
+            if value == "1":
+                refuse.append("the guest is a template")
+        elif key not in REWRITTEN:
+            dropped.append(key)
+    for key, value in lxc:
+        if key == "lxc.environment.runtime":
+            if re.fullmatch(TEXT, value):
+                plan["env"].append(value)
+        elif key == "lxc.idmap":
+            if " ".join(value.split()) not in IDMAP_DEFAULT:
+                refuse.append("the guest has a custom lxc.idmap")
+        else:
+            dropped.append(key)
+    dropped += ["a line that is not understood"] * bool(odd)
+    keep["unprivileged"] = keep.get("unprivileged", "0")
+    keep.setdefault("memory", "512")        # the Proxmox default, made explicit
+    if guest["memory_mb"]:
+        keep["memory"] = str(min(int(keep["memory"]), guest["memory_mb"]))
+    if keep["unprivileged"] == "0" and not guest["allow_privileged"]:
+        refuse.append("the guest is privileged and allow_privileged is not set")
+    if "rootfs" not in plan["volumes"] and not refuse:
+        raise error("the archived config has no rootfs")
+    plan["refused"] = refuse[0] if refuse else None
+    plan["dropped"] = sorted(set(dropped))
+    return plan
+
+
+def restore_args(plan, vmid, storage, run):
+    args = ["pct", "restore", str(vmid), "-"]
+    for key, vol in plan["volumes"].items():
+        size = f"{vol['bytes'] / GIB:.6f}".rstrip("0").rstrip(".")
+        options = [o for o in vol["options"] if o.startswith(("mp=", "backup="))]
+        args += [f"--{key}", ",".join([f"{storage}:{size}", *options])]
+    for key, net in plan["nets"].items():
+        args += [f"--{key}", net]
+    # No --unique: it replaces the given netN with the archived ones, bridge and address included.
+    return args + ["--unprivileged", plan["keep"]["unprivileged"], "--onboot", "0",
+                   "--memory", plan["keep"]["memory"], "--tags", TAG, "--description", marker(run)]
+
+
+def marker(run):
+    return f"vzdrill run={run}"
+
+
+def own_volume(volid, vmid):
+    return bool(re.fullmatch(rf"[a-zA-Z][\w.-]*:(?:{vmid}/)?(?:vm|subvol)-{vmid}-[\w.-]+", volid))
+
+
+def final_config(plan, restored, run):
+    """The config of the clone, rebuilt from the plan. Only volume ids come from the restore."""
+    conf, _, _ = parse_conf(restored)
+    lines = [f"#{marker(run)}"]
+    lines += [f"{k}: {v}" for k, v in sorted(plan["keep"].items())]
+    lines += [f"{k}: {v}" for k, v in sorted(plan["nets"].items())]
+    for key, vol in sorted(plan["volumes"].items()):
+        p = props(conf.get(key, ""), "volume")
+        size = [f"size={p['size']}"] if "size" in p else []
+        lines.append(f"{key}: " + ",".join([p.get("volume", ""), *vol["options"], *size]))
+    lines += ["onboot: 0", f"tags: {TAG}"]
+    lines += [f"lxc.environment.runtime: {v}" for v in plan["env"]]
+    return "\n".join(lines) + "\n"
+
+
+def config_problems(raw, vmid, bridge, run):
+    """S2, S3, S5 on what Proxmox will really use. Independent from how it was written."""
+    conf, lxc, odd = parse_conf(raw)
+    bad = [f"raw entry {k}" for k, _ in lxc if k != "lxc.environment.runtime"]
+    bad += ["a line that is not understood"] * bool(odd)
+    if re.search(r"^\[", raw, re.M):
+        bad.append("extra section")
+    for key, value in conf.items():
+        if key == "rootfs" or re.fullmatch(r"mp\d+", key):
+            if not own_volume(props(value, "volume").get("volume", ""), vmid):
+                bad.append(f"{key} is not a volume of this guest")
+        elif re.fullmatch(r"net\d+", key):
+            if props(value, "name").get("bridge") != bridge:
+                bad.append(f"{key} is not on {bridge}")
+        elif key == "features":
+            if set(props(value, "?")) - {"nesting", "keyctl"}:
+                bad.append("features")
+        elif key not in SIMPLE and key not in ("onboot", "tags"):
+            bad.append(f"key {key}")
+    if conf.get("onboot") != "0":
+        bad.append("onboot is not 0")
+    if not has_marker(raw, run):
+        bad.append("marker missing")
+    return bad
+
+
+def has_marker(raw, run):
+    return f"#{marker(run)}" in raw.split("\n[")[0].split("\n")
+
+
+# --- archive: decompression, hashing, tar walk ---
+
+MAGIC = [(b"\x28\xb5\x2f\xfd", ["zstd", "-dcq"]), (b"\x1f\x8b", ["gzip", "-dcq"]),
+         (b"\x89LZO", ["lzop", "-dcq"])]
+
+
+class Source:
+    """Feeds the archive to a decompressor and hashes the compressed bytes on the way."""
+
+    def __init__(self, fd):
+        self.fd, self.sha, self.count = fd, hashlib.sha256(), 0
+        self.read_error, self.stop, self.leftover = None, False, 0
+        first = b""
+        try:
+            with Interrupts.allowed():
+                while len(first) < 4 and (part := os.read(fd, CHUNK)):
+                    first += part
+        except OSError as e:
+            raise error(f"cannot read the archive: {e}") from None
+        cmd = next((c for magic, c in MAGIC if first.startswith(magic)), ["cat"])
+        self.log = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self.log, env=ENV, start_new_session=True)
+        except OSError as e:
+            raise error(f"cannot run {cmd[0]}: {e}") from None
+        self.thread = threading.Thread(target=self.feed, args=(first,), daemon=True)
+        self.thread.start()
+
+    def feed(self, data):
+        alive = True
+        try:
+            while data and not self.stop:
+                self.sha.update(data)
+                self.count += len(data)
+                if alive:
+                    try:
+                        self.proc.stdin.write(data)
+                    except OSError:
+                        alive = False       # keep reading: the size and hash still matter
+                else:
+                    self.leftover += len(data)
+                data = os.read(self.fd, CHUNK)
+        except OSError as e:
+            self.read_error = str(e)
+        finally:
+            with contextlib.suppress(OSError):
+                self.proc.stdin.close()
+
+    def finish(self):
+        with Interrupts.allowed():
+            self.thread.join()
+            return self.proc.wait()
+
+    def abort(self):
+        self.stop = True
+        self.proc.kill()
+        self.proc.wait()
+
+    def messages(self):
+        self.log.seek(0)
+        return tail(self.log.read().decode("utf-8", "replace"))
+
+
+class SinkClosed(Exception):
+    pass
+
+
+class Tee:
+    """File object for tarfile that keeps, then forwards, exactly the bytes it reads."""
+
+    def __init__(self, src):
+        self.src, self.sink, self.kept, self.total, self.last_data = src, None, [], 0, 0
+
+    def read(self, size):
+        data = self.src.read(size)
+        body = data.rstrip(b"\0")
+        if body:
+            self.last_data = self.total + len(body)
+        self.total += len(data)
+        if self.sink is None:
+            self.kept.append(data)
+        else:
+            self.forward(data)
+        return data
+
+    def forward(self, data):
+        try:
+            self.sink.write(data)
+        except OSError:
+            raise SinkClosed from None
+
+    def replay(self, sink):
+        self.sink = sink
+        for data in self.kept:
+            self.forward(data)
+        self.kept = []
+
+
+class Archive:
+    """Walks the tar once: config first, then file times while the bytes go to pct."""
+
+    def __init__(self, src):
+        self.tee, self.tar, self.broken = Tee(src), None, None
+
+    def next(self):
+        try:
+            with Interrupts.allowed():
+                if self.tar is None:
+                    self.tar = tarfile.open(fileobj=self.tee, mode="r|", bufsize=CHUNK)
+                member = self.tar.next()
+                self.tar.members = []       # tarfile would keep every header in memory
+                return member
+        except (tarfile.TarError, EOFError, ValueError) as e:
+            self.broken = f"tar: {e}"
+            return None
+
+    def config(self):
+        """The raw pct.conf, or None when the tar is broken before it."""
+        for _ in range(CONFIG_MEMBERS):
+            member = self.next()
+            if member is None:
+                if self.tee.kept and self.tee.kept[0].startswith(b"VMA\0"):
+                    raise Stop("SKIPPED", "this is a virtual machine archive; only containers are supported")
+                self.broken = self.broken or "tar: ends before the guest config"
+                return None
+            if os.path.normpath(member.name) == "etc/vzdump/pct.conf" and member.isreg():
+                if member.size > CHUNK:
+                    raise error("the archived config is too large")
+                try:
+                    return self.tar.extractfile(member).read().decode("utf-8", "replace")
+                except (tarfile.TarError, OSError) as e:
+                    self.broken = f"tar: {e}"
+                    return None
+        raise error(f"no pct.conf in the first {CONFIG_MEMBERS} members of the archive")
+
+    def rest(self, sink, patterns, started=lambda: None):
+        """Forward everything to sink. Returns {pattern: newest mtime of a matching file}."""
+        newest = {}
+        with Interrupts.allowed():
+            self.tee.replay(sink)
+        started()
+        while (member := self.next()) is not None:
+            if member.isreg():
+                name = "/" + os.path.normpath(member.name)
+                for pattern in patterns:
+                    if fnmatch.fnmatchcase(name, pattern):
+                        newest[pattern] = max(newest.get(pattern, member.mtime), member.mtime)
+        end = self.tar.offset if self.tar else 0
+        with Interrupts.allowed():
+            while self.tee.read(CHUNK):
+                pass
+        # tarfile stops quietly on a damaged or missing header: a complete tar ends with two
+        # empty blocks and has nothing but zeros after its last member.
+        if not self.broken and (self.tee.last_data > end or self.tee.total < end + 1024):
+            self.broken = "tar: damaged, or it ends too early"
+        return newest
+
+
+def archive_verdict(stream, read_error, unpack_code, leftover, tar_error, count, size, hash_ok):
+    """Which side is bad (section 7.1)? None when nothing is wrong with the archive."""
+    if read_error:
+        return "ERROR", f"cannot read the archive: {read_error}"
+    if unpack_code < 0:
+        return "ERROR", f"the decompressor was killed by signal {-unpack_code}"
+    broken = tar_error or (f"decompression failed with code {unpack_code}" if unpack_code else None)
+    if stream and size is not None and count != size:
+        return "ERROR", f"the stream has {count} bytes, {size} expected"
+    if broken and stream and size is None and not leftover:
+        return "ERROR", f"the stream ends early or is damaged ({broken}); --size would tell which"
+    if broken:
+        return "FAIL", f"bad archive: {broken}"
+    if hash_ok is False:
+        return "FAIL", "the SHA-256 does not match"
+    return None
+
+
+def parse_date(text):
+    m = re.search(r"(\d{4})_(\d\d)_(\d\d)-(\d\d)_(\d\d)_(\d\d)", text)
+    try:
+        if m:
+            return dt.datetime(*map(int, m.groups())).astimezone()
+        return dt.datetime.fromisoformat(text).astimezone()
+    except ValueError:
+        return None
+
+
+def archive_name(path):
+    """(guest, date) from a vzdump file name; either can be None."""
+    name = os.path.basename(path)
+    m = re.match(r"vzdump-(?:lxc|qemu)-(\d+)-", name)
+    return (m[1] if m else None), parse_date(name) if m else None
+
+
+def sidecar(path):
+    text = read(path + ".sha256")
+    if text is None:
+        return None
+    word = (text.split() or [""])[0].lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", word):
+        raise error(f"{os.path.basename(path)}.sha256 does not start with a SHA-256")
+    return word
+
+
+# --- drill bridge (S4) ---
+
+# The node answers ARP for all its addresses on every bridge, and routes what it receives there.
+# An empty bridge is therefore not enough: with rp_filter=0, packets of the clone reach the LAN.
+BRIDGE_SYSCTL = {"ipv6/conf/{}/disable_ipv6": "1", "ipv4/conf/{}/forwarding": "0",
+                 "ipv4/conf/{}/rp_filter": "1", "ipv4/conf/{}/arp_ignore": "8"}
+
+
+def bridge_exists(name):
+    return os.path.exists(f"/sys/class/net/{name}")
+
+
+def bridge_create(name):
+    must("ip", "link", "add", name, "type", "bridge")
+    for key, value in BRIDGE_SYSCTL.items():
+        with open("/proc/sys/net/" + key.format(name), "w") as f:
+            f.write(value)
+    must("ip", "link", "set", name, "up")
+
+
+def bridge_problems(name, members=()):
+    base = f"/sys/class/net/{name}"
+    if not os.path.isdir(f"{base}/bridge"):
+        return [f"{name} is not a bridge"]
+    bad = [f"it has the unexpected member {m}" for m in sorted(set(os.listdir(f"{base}/brif")) - set(members))]
+    if os.path.exists(f"{base}/master") or glob.glob(f"{base}/upper_*"):
+        bad.append("another interface sits on top of it")
+    for link in json.loads(must("ip", "-j", "addr", "show", "dev", name)):
+        bad += [f"it has the address {a.get('local')}" for a in link.get("addr_info", [])]
+    for key, value in BRIDGE_SYSCTL.items():
+        if (read("/proc/sys/net/" + key.format(name)) or "").strip() != value:
+            bad.append(f"{key.format(name)} is not {value}")
+    return bad
+
+
+def require_isolated(name, members=()):
+    if bad := bridge_problems(name, members):
+        raise error(f"bridge {name} is not isolated: {'; '.join(bad)}")
+
+
+# --- code that runs inside the network namespace of the guest (vzdrill _net) ---
+
+def net_probe(probe):
+    if probe["type"] == "tcp":
+        with socket.create_connection((probe["host"], probe["port"]), 10):
+            return None
+    u = urllib.parse.urlsplit(probe["url"])
+    if u.scheme == "https":
+        conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=10,
+                                           context=ssl._create_unverified_context())
+    else:
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=10)
+    try:
+        conn.request("GET", urllib.parse.urlunsplit(("", "", u.path or "/", u.query, "")),
+                     headers={"User-Agent": "vzdrill", "Connection": "close"})
+        answer = conn.getresponse()
+        if answer.status != probe["expect_status"]:
+            return f"status {answer.status}, expected {probe['expect_status']}"
+        if probe["expect_body"] is not None:
+            if probe["expect_body"].encode() not in answer.read(CHUNK):
+                return "the body does not contain the expected text"
+    finally:
+        conn.close()
+    return None
+
+
+def arp_answers(iface, targets, wait=1.5):
+    """Addresses that something else on the wire answers for. Works without an IP address."""
+    found = set()
+    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806)) as s:
+        s.bind((iface, 0x0806))
+        mac = s.getsockname()[4]
+        for target in targets:
+            s.send(b"\xff" * 6 + mac + struct.pack("!HHHBBH", 0x0806, 1, 0x0800, 6, 4, 1)
+                   + mac + bytes(4) + bytes(6) + socket.inet_aton(target))
+        end = time.monotonic() + wait
+        while (left := end - time.monotonic()) > 0 and select.select([s], [], [], left)[0]:
+            frame = s.recv(128)
+            if len(frame) >= 42 and frame[20:22] == b"\0\2" and frame[22:28] != mac:
+                found.add(socket.inet_ntoa(frame[28:32]))
+    return found & set(targets)
+
+
+def tcp_answers(targets, ports=(22, 8006), wait=2):
+    socks = {}
+    for target in targets:
+        for number in ports:
+            s = socket.socket(socket.AF_INET6 if ":" in target else socket.AF_INET)
+            s.setblocking(False)
+            with contextlib.suppress(OSError):
+                s.connect_ex((target, number))
+            socks[s] = target
+    time.sleep(wait)
+    found = set()
+    for s in select.select([], list(socks), [], 0)[1]:
+        # A refused connection is an answer too: the packet arrived somewhere.
+        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) in (0, 111):
+            found.add(socks[s])
+    for s in socks:
+        s.close()
+    return found
+
+
+def net_isolation(job):
+    links = json.loads(must("ip", "-j", "addr"))
+    own = {a["local"] for link in links for a in link["addr_info"] if "local" in a}
+    targets = [t for t in job["targets"] if t not in own]
+    found = tcp_answers(targets)
+    down = []
+    for iface in job["ifaces"]:
+        try:
+            found |= arp_answers(iface, [t for t in targets if ":" not in t])
+        except OSError as e:
+            down.append(f"{iface}: {e}")
+    return {"answers": sorted(found), "untested": down}
+
+
+def cmd_net():
+    job = json.load(sys.stdin)
+    if job["mode"] == "isolation":
+        print(json.dumps(net_isolation(job)))
+        return 0
+    try:
+        problem = net_probe(job["probe"])
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        problem = f"{type(e).__name__}: {e}"
+    print(json.dumps({"problem": problem}))
+    return 0
+
+
+def in_guest_net(pid, job, timeout=60):
+    out = must("nsenter", "-t", pid, "-n", "--", sys.executable, "-I", os.path.abspath(__file__),
+               "_net", data=json.dumps(job).encode(), timeout=timeout)
+    return json.loads(out)
+
+
+# --- node ---
+
+def cluster_guests():
+    try:
+        return set(json.loads(read(f"{PVE}/.vmlist", ""))["ids"])
+    except (ValueError, KeyError):
+        raise error(f"cannot read the guest list in {PVE}/.vmlist") from None
+
+
+def storage_volumes(storage):
+    """[(volume id, vmid)] on a storage."""
+    rows = [line.split() for line in must("pvesm", "list", storage).splitlines()[1:]]
+    return [(r[0], r[-1]) for r in rows if len(r) >= 2]
+
+
+def pick_vmid(first, last, storage):
+    # S1. Volumes without a guest count as taken, so that everything found later is ours.
+    taken = cluster_guests() | {vmid for _, vmid in storage_volumes(storage)}
+    taken |= set(re.findall(r"^(?:ct|vm):\s*(\d+)", read(f"{PVE}/ha/resources.cfg", ""), re.M))
+    for vmid in range(first, last + 1):
+        if str(vmid) not in taken and not os.path.exists(f"/var/lib/lxc/{vmid}/config"):
+            return vmid
+    raise error(f"no free VMID between {first} and {last}")
+
+
+def storage_status(storage):
+    out = must("pvesh", "get", f"/nodes/{socket.gethostname().split('.')[0]}/storage/{storage}/status",
+               "--output-format", "json")
+    status = json.loads(out)
+    if not status.get("active") or "rootdir" not in status.get("content", ""):
+        raise error(f"storage {storage} is not active or does not accept containers")
+    return status
+
+
+def room_problem(need, memory_mb, status, available_mb, cfg):
+    """S7. The full configured size counts, also on thin storage."""
+    reserve = status["total"] * cfg["storage_reserve_percent"] // 100
+    if need > status["avail"] - reserve:
+        return (f"not enough room on {cfg['storage']}: needs {human(need)}, {human(status['avail'])} "
+                f"free, {human(reserve)} reserved")
+    if memory_mb > available_mb - cfg["memory_reserve_mb"]:
+        return (f"not enough memory: needs {memory_mb} MB, {available_mb} MB available, "
+                f"{cfg['memory_reserve_mb']} MB reserved")
+    return None
+
+
+def available_mb():
+    return int(re.search(r"MemAvailable:\s+(\d+)", read("/proc/meminfo"))[1]) // 1024
+
+
+def vzdump_running():
+    # The lock file always exists: what counts is whether it is held (S8).
+    try:
+        with open(VZDUMP_LOCK) as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+@contextlib.contextmanager
+def drill_lock():
+    with open(LOCK, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise error("another vzdrill is running") from None
+        yield
+
+
+def node_addresses():
+    """Addresses that must not answer from inside the drill: the node's own, and its gateways."""
+    found = {a["local"] for link in json.loads(must("ip", "-j", "addr"))
+             for a in link["addr_info"] if a.get("scope") == "global" and "local" in a}
+    for family in ("-4", "-6"):
+        found |= {r["gateway"] for r in json.loads(must("ip", "-j", family, "route", "show", "default") or "[]")
+                  if "gateway" in r}
+    return sorted(a for a in found if not a.lower().startswith("fe80"))
+
+
+# --- state and removal (S6) ---
+
+def state_path():
+    return f"{STATE_DIR}/current.json"
+
+
+def load_state():
+    text = read(state_path())
+    if text is None:
+        return None
+    try:
+        state = json.loads(text)
+        int(state["vmid"]), state["run"], state["storage"], state["bridge"]
+        return state
+    except (ValueError, KeyError, TypeError):
+        raise error(f"{state_path()} is damaged; look for guests tagged '{TAG}' by hand") from None
+
+
+def save_state(state):
+    write_atomic(state_path(), json.dumps(state) + "\n")
+
+
+def conf_path(vmid):
+    return f"{PVE}/lxc/{vmid}.conf"
+
+
+def identity(raw):
+    return parse_conf(raw)[0].get("meta")
+
+
+def is_ours(raw, state):
+    """Proof that a guest was made by the run in the state file."""
+    if has_marker(raw, state["run"]):
+        return True
+    # Proxmox writes the description only at the end of a restore. Until then the config holds a
+    # lock and, on recent versions, an identity that vzdrill noted when the restore began.
+    conf, lxc, odd = parse_conf(raw)
+    return (state.get("step") == "restore" and not lxc and not odd and conf.get("lock") == "create"
+            and set(conf) <= {"lock", "meta"}
+            and state.get("identity") in (None, conf.get("meta")))
+
+
+def restore_running(state):
+    cmdline = read(f"/proc/{state.get('pid') or 0}/cmdline", "")
+    return "restore" in cmdline and str(state["vmid"]) in cmdline
+
+
+def remove(state, first, last):
+    """Destroy what the run in the state file made. Returns what is left, as text."""
+    vmid, run = int(state["vmid"]), state["run"]
+    left, conf = [], conf_path(vmid)
+    for _ in range(60):     # an orphaned pct cleans up by itself once its input ends
+        if not restore_running(state):
+            break
+        time.sleep(1)
+    else:
+        return [f"the restore of guest {vmid} is still running (pid {state['pid']})"]
+    raw = read(conf)
+    if raw is not None:
+        if not first <= vmid <= last or not is_ours(raw, state):
+            return [f"guest {vmid} does not carry the marker of run {run}: not touched. "
+                    f"If it is a leftover: pct stop {vmid}; pct destroy {vmid}"]
+        if sh("pct", "status", vmid)[1].strip() != "status: stopped":
+            sh("pct", "stop", vmid)
+        if "lock" in parse_conf(raw)[0]:
+            sh("pct", "unlock", vmid)
+        sh("umount", "-R", f"/var/lib/lxc/{vmid}/rootfs")       # left by a killed restore
+        rc, out, err = sh("pct", "destroy", vmid, timeout=300)
+        if read(conf) is not None:
+            left.append(f"guest {vmid}: pct destroy failed: {tail(err or out, 300)}")
+    if first <= vmid <= last and str(vmid) not in cluster_guests() and state.get("step"):
+        # The VMID had no volume when the run began, so these are ours even without a config.
+        for volid, owner in storage_volumes(state["storage"]):
+            if owner == str(vmid) and own_volume(volid, vmid):
+                sh("umount", "-R", f"/var/lib/lxc/{vmid}/rootfs")
+                if sh("pvesm", "free", volid)[0]:
+                    left.append(f"volume {volid}")
+        # pct destroy leaves these; a folder that is not empty stays.
+        with contextlib.suppress(OSError):
+            os.unlink(f"/var/lib/lxc/{vmid}/rules.seccomp")
+        for path in ("passthrough", "rootfs", ""):
+            with contextlib.suppress(OSError):
+                os.rmdir(f"/var/lib/lxc/{vmid}/{path}")
+    bridge = state["bridge"]
+    if state.get("bridge_created") and bridge_exists(bridge):
+        if os.listdir(f"/sys/class/net/{bridge}/brif") or sh("ip", "link", "del", bridge)[0]:
+            left.append(f"bridge {bridge}")
+    return left
+
+
+# --- history, metrics, notification ---
+
+def history():
+    out = []
+    for line in read(f"{STATE_DIR}/history.jsonl", "").splitlines():
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            entry = json.loads(line)
+            entry["guest"], entry["verdict"], entry["time"] + 0
+            out.append(entry)
+    return out
+
+
+def last_runs(entries):
+    """{guest: (last entry, last PASS entry or None)}"""
+    out = {}
+    for e in entries:
+        out[e["guest"]] = (e, e if e["verdict"] == "PASS" else out.get(e["guest"], (0, None))[1])
+    return out
+
+
+def metrics(entries):
+    series = {"vzdrill_last_run_timestamp_seconds": [], "vzdrill_last_pass_timestamp_seconds": [],
+              "vzdrill_last_verdict": [], "vzdrill_restore_seconds": []}
+    for guest, (last, passed) in sorted(last_runs(entries).items()):
+        label = 'guest="' + re.sub(r'["\\\n]', "_", guest) + '"'
+        series["vzdrill_last_run_timestamp_seconds"].append(f"{{{label}}} {last['time']}")
+        if passed:
+            series["vzdrill_last_pass_timestamp_seconds"].append(f"{{{label}}} {passed['time']}")
+        for v in EXIT:
+            series["vzdrill_last_verdict"].append(
+                f"{{{label},verdict=\"{v}\"}} {int(v == last['verdict'])}")
+        if last.get("restore_s") is not None:
+            series["vzdrill_restore_seconds"].append(f"{{{label}}} {last['restore_s']}")
+    return "".join(f"# TYPE {name} gauge\n" + "".join(f"{name}{row}\n" for row in rows)
+                   for name, rows in series.items() if rows)
+
+
+def notify(command, report):
+    """None when the command worked, otherwise why not."""
+    rc, out, err = sh(*command, data=json.dumps(report).encode(), timeout=60)
+    return f"notification failed with code {rc}: {tail(err or out, 300)}" if rc else None
+
+
+def publish(cfg, report):
+    if cfg and cfg["notify"] and report["verdict"] in cfg["notify_on"]:
+        if problem := notify(cfg["notify"], report):
+            report["notify_error"] = problem
+            say(problem)
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(f"{STATE_DIR}/history.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(report) + "\n")
+    if cfg and cfg["metrics_file"]:
+        try:
+            write_atomic(cfg["metrics_file"], metrics(history()))
+        except OSError as e:
+            report["metrics_error"] = str(e)
+            say(f"cannot write the metrics: {e}")
+
+
+def exit_code(report):
+    code = EXIT[report["verdict"]]
+    return 2 if code != 1 and ("notify_error" in report or "metrics_error" in report) else code
+
+
+# --- the drill ---
+
+class Drill:
+    def __init__(self, cfg, args):
+        self.cfg, self.args, self.state = cfg, args, None
+        self.run = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S-") + secrets.token_hex(2)
+        self.report = {"run": self.run, "time": int(time.time()), "guest": args.name,
+                       "archive": None, "archive_age_h": None, "verdict": "ERROR", "detail": "",
+                       "reached": "start", "hash": "absent", "restore_s": None, "boot_s": None,
+                       "probes": [], "dropped": [], "not_in_backup": [], "leftovers": []}
+        self.date = self.expected = self.fd = self.source = self.pct = None
+
+    def step(self, name):
+        Interrupts.check()
+        self.report["reached"] = name
+        say(f"vzdrill: {name}")
+
+    def save(self, **changes):
+        self.state.update(changes)
+        save_state(self.state)
+
+    def execute(self):
+        try:
+            self.report["verdict"] = self.drill()
+        except Stop as e:
+            self.report["verdict"], self.report["detail"] = e.verdict, e.detail
+            if e.output:
+                self.report["output"] = e.output
+        except Exception as e:      # a bug is never a statement about the backup
+            self.report["detail"] = f"internal error: {type(e).__name__}: {e}"
+        finally:
+            Interrupts.armed = False
+            try:
+                self.cleanup()
+            except Exception as e:
+                self.report["leftovers"].append(f"cleanup failed: {getattr(e, 'detail', None) or e}")
+            if self.report["leftovers"]:
+                if self.report["verdict"] in ("PASS", "BOOTED"):
+                    self.report["detail"] = "the drill left something behind"
+                if self.report["verdict"] != "FAIL":
+                    self.report["verdict"] = "ERROR"
+        return self.report
+
+    def cleanup(self):
+        if self.source:
+            self.source.abort()
+        if self.pct:
+            with contextlib.suppress(OSError):
+                self.pct.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.pct.wait(300)      # pct removes a partial guest by itself
+        if not self.state:
+            return
+        if self.args.keep and self.report["reached"] in ("boot", "isolation", "probes") \
+                and self.report["verdict"] != "ERROR":
+            self.report["kept"] = self.state["vmid"]
+            say(f"vzdrill: guest {self.state['vmid']} is kept; remove it with: vzdrill cleanup --apply")
+            return
+        say("vzdrill: cleanup")
+        self.report["leftovers"] = remove(self.state, *self.cfg["vmid_range"])
+        if not self.report["leftovers"]:
+            os.unlink(state_path())
+
+    def open(self):
+        args, report = self.args, self.report
+        if args.stdin:
+            self.fd, self.expected = 0, (args.sha256 or "").lower() or None
+            report["archive"] = "stdin"
+            if args.date and not (date := parse_date(args.date)):
+                raise error("--date is not a date")
+            self.date = date if args.date else None
+        else:
+            name = os.path.basename(args.archive)
+            report["archive"] = name
+            guest, self.date = archive_name(args.archive)
+            report["guest"] = args.name or guest
+            if name.startswith("vzdump-qemu-"):
+                raise Stop("SKIPPED", "this is a virtual machine archive; only containers are supported")
+            try:
+                self.fd = os.open(args.archive, os.O_RDONLY | os.O_CLOEXEC)     # S9
+            except OSError as e:
+                raise error(f"cannot open the archive: {e}") from None
+            self.date = self.date or dt.datetime.fromtimestamp(os.fstat(self.fd).st_mtime).astimezone()
+            self.expected = (args.sha256 or "").lower() or sidecar(args.archive)
+            if not report["guest"]:
+                raise error("the file name has no guest number; use --name")
+        self.guest = guest_config(self.cfg, report["guest"])
+        if self.date:
+            report["archive_age_h"] = round((time.time() - self.date.timestamp()) / 3600, 1)
+        elif self.guest["max_age"] or any(p["type"] == "fresh" for p in self.guest["probe"]):
+            raise error("max_age and fresh need the archive date: use --date")
+
+    def archive_problem(self):
+        """Raise the verdict of the archive itself, once it was read to its end."""
+        code, src = self.source.finish(), self.source
+        ok = None if self.expected is None else src.sha.hexdigest() == self.expected
+        bad = archive_verdict(self.args.stdin, src.read_error, code, src.leftover,
+                              self.archive.broken, src.count, self.args.size, ok)
+        if ok is not None:
+            self.report["hash"] = "verified" if ok else "mismatch"
+        if bad:
+            raise Stop(*bad, src.messages())
+
+    def read_config(self):
+        self.source = Source(self.fd)
+        self.archive = Archive(self.source.proc.stdout)
+        raw = self.archive.config()
+        if raw is None:
+            while self.source.proc.stdout.read(CHUNK):
+                pass
+            self.archive_problem()
+            raise error("no guest config in the archive")
+        return raw
+
+    def make_plan(self):
+        report = self.report
+        plan = build_plan(self.read_config(), self.guest, self.cfg["bridge"])
+        report["dropped"], report["not_in_backup"] = plan["dropped"], plan["not_in_backup"]
+        if self.guest["max_age"] and time.time() - self.date.timestamp() > self.guest["max_age"]:
+            raise Stop("FAIL", f"the archive is {report['archive_age_h']} hours old, older than max_age")
+        if plan["refused"]:
+            raise Stop("SKIPPED", plan["refused"])
+        if problem := room_problem(sum(v["bytes"] for v in plan["volumes"].values()),
+                                   int(plan["keep"]["memory"]), storage_status(self.cfg["storage"]),
+                                   available_mb(), self.cfg):
+            raise Stop("SKIPPED", problem)
+        return plan
+
+    def drill(self):
+        cfg, report = self.cfg, self.report
+        self.open()
+        if load_state():
+            raise error("an earlier run left something behind; run: vzdrill cleanup --apply")
+        if vzdump_running():
+            raise error("a vzdump job is running on this node")
+        self.step("plan")
+        plan = self.make_plan()
+        vmid = pick_vmid(*cfg["vmid_range"], cfg["storage"])
+
+        self.step("bridge")
+        bridge = cfg["bridge"]
+        # A bridge that is already there is checked, never changed or removed.
+        self.state = {"run": self.run, "guest": report["guest"], "vmid": vmid, "step": None,
+                      "storage": cfg["storage"], "bridge": bridge,
+                      "bridge_created": not bridge_exists(bridge)}
+        self.save()
+        if self.state["bridge_created"]:
+            bridge_create(bridge)
+        require_isolated(bridge)
+
+        self.step("restore")
+        begin = time.monotonic()
+        newest = self.restore(plan, vmid)
+        report["restore_s"] = round(time.monotonic() - begin)
+
+        self.step("config")
+        write_atomic(conf_path(vmid), final_config(plan, read(conf_path(vmid), ""), self.run))
+        if bad := config_problems(read(conf_path(vmid), ""), vmid, bridge, self.run):
+            raise error(f"the config of the clone is not safe: {'; '.join(bad)}")
+        require_isolated(bridge)
+
+        self.step("boot")
+        self.save(step="guest")
+        begin = time.monotonic()
+        rc, out, err = sh("pct", "start", vmid)
+        if rc:
+            raise Stop("FAIL", "the guest does not start", tail(err or out))
+        members = [f"veth{vmid}i{key[3:]}" for key in plan["nets"]]
+        require_isolated(bridge, members)
+        pid = self.settle(vmid)
+        report["boot_s"] = round(time.monotonic() - begin)
+
+        self.step("isolation")
+        targets = set(node_addresses())
+        for net in plan["nets"].values():
+            targets |= {v for k, v in props(net, "name").items() if k in ("gw", "gw6")}
+        answer = in_guest_net(pid, {"mode": "isolation", "targets": sorted(targets),
+                                    "ifaces": [props(n, "name")["name"] for n in plan["nets"].values()]})
+        if answer["answers"]:
+            sh("pct", "stop", vmid)
+            raise error(f"the guest is not isolated: {', '.join(answer['answers'])} answered")
+        if answer["untested"]:
+            raise error(f"the isolation could not be tested: {'; '.join(answer['untested'])}")
+
+        self.step("probes")
+        if not self.guest["probe"]:
+            report["detail"] = "it starts, but no probe is configured: the service was not tested"
+            return "BOOTED"
+        self.probe(vmid, pid, newest)
+        return "PASS"
+
+    def restore(self, plan, vmid):
+        patterns = [p["path"] for p in self.guest["probe"] if p["type"] == "fresh"]
+        log = tempfile.TemporaryFile()
+        self.save(step="restore")
+        self.pct = subprocess.Popen(restore_args(plan, vmid, self.cfg["storage"], self.run),
+                                    stdin=subprocess.PIPE, stdout=log, stderr=log, env=ENV,
+                                    start_new_session=True, bufsize=0)
+        self.save(pid=self.pct.pid)
+
+        def started():      # pct reads its input only after it reserved the VMID
+            self.save(identity=identity(read(conf_path(vmid), "")))
+
+        def output():
+            log.seek(0)
+            return tail(log.read().decode("utf-8", "replace"))
+
+        try:
+            newest = self.archive.rest(FullWriter(self.pct.stdin), patterns, started)
+            self.pct.stdin.close()
+        except SinkClosed:
+            self.pct.wait()
+            raise error("pct restore stopped before the end of the archive", output()) from None
+        with Interrupts.allowed():
+            code = self.pct.wait()
+        self.archive_problem()
+        if code:
+            raise error(f"pct restore failed with code {code}", output())
+        return newest
+
+    def settle(self, vmid):
+        """Wait until init has started everything. Returns the pid of init, seen from the node."""
+        begin = time.monotonic()
+        while (waited := time.monotonic() - begin) < self.cfg["boot_timeout"]:
+            pid = sh("lxc-info", "-n", vmid, "-pH")[1].strip()
+            if not pid:
+                raise Stop("FAIL", "the guest stopped while it was starting")
+            if (read(f"/proc/{pid}/comm") or "").strip() == "systemd":
+                state = sh("pct", "exec", vmid, "--", "systemctl", "is-system-running", timeout=30)[1].strip()
+                done = state in ("running", "degraded")
+                if state == "maintenance":
+                    raise Stop("FAIL", "systemd is in maintenance mode")
+            else:       # neither systemd nor OpenRC: staying alive for a while is all there is to see
+                state = sh("pct", "exec", vmid, "--", "sh", "-c", "test -x /sbin/openrc && echo openrc; "
+                           "cat /run/openrc/softlevel; test -e /run/openrc/rc.starting && echo; "
+                           "test -e /run/openrc/rc.starting && echo starting", timeout=30)[1].split()
+                done = openrc_settled(state) if state else waited > 10
+            if done:
+                if state == "degraded":
+                    self.report["boot"] = "degraded"
+                return pid
+            pause(1)
+        raise Stop("FAIL", f"the guest did not finish starting in {self.cfg['boot_timeout']} s")
+
+    def probe(self, vmid, pid, newest):
+        begin = time.monotonic()
+        waiting = list(range(len(self.guest["probe"])))
+        self.report["probes"] = [{"type": p["type"], "ok": False} for p in self.guest["probe"]]
+        while True:
+            for i in list(waiting):
+                probe, result = self.guest["probe"][i], self.report["probes"][i]
+                left = max(5, self.cfg["probe_timeout"] - (time.monotonic() - begin))
+                if probe["type"] == "fresh":
+                    problem = fresh_problem(probe, newest.get(probe["path"]), self.date.timestamp())
+                elif probe["type"] == "exec":
+                    problem = exec_problem(probe, *sh("pct", "exec", vmid, "--", *probe["command"], timeout=left))
+                else:
+                    problem = in_guest_net(pid, {"mode": "probe", "probe": probe})["problem"]
+                Interrupts.check()
+                if problem:
+                    result["problem"] = problem
+                    if probe["type"] == "fresh":        # the archive will not change
+                        raise Stop("FAIL", f"probe {i + 1} (fresh): {problem}")
+                else:
+                    result.pop("problem", None)
+                    result.update(ok=True, after_s=round(time.monotonic() - begin))
+                    waiting.remove(i)
+            if not waiting:
+                return
+            if time.monotonic() - begin > self.cfg["probe_timeout"]:
+                i = waiting[0]
+                raise Stop("FAIL", f"probe {i + 1} ({self.guest['probe'][i]['type']}): "
+                                   f"{self.report['probes'][i]['problem']}")
+            pause(2)
+
+
+class FullWriter:
+    """An unbuffered pipe can take less than it was given."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def write(self, data):
+        view = memoryview(data)
+        while view:
+            view = view[self.raw.write(view):]
+
+
+def openrc_settled(words):
+    """words: "openrc", the current runlevel once there is one, "starting" during a change."""
+    return len(words) == 2 and words[1] not in ("sysinit", "boot", "starting")
+
+
+def fresh_problem(probe, newest, archive_time):
+    if newest is None:
+        return f"no file matches {probe['path']} in the archive"
+    age = archive_time - newest
+    if age > probe["within"]:
+        return f"the newest file is {age / 3600:.1f} hours older than the archive"
+    return None
+
+
+def exec_problem(probe, code, out, err):
+    if code:
+        return f"exit code {code}: {tail(err or out, 300)}"
+    if probe["expect_output"] is not None and out.strip() != probe["expect_output"].strip():
+        return f"unexpected output: {tail(out, 300)}"
+    return None
+
+
+# --- commands ---
+
+def archives(cfg):
+    """{guest: newest archive path} in archive_dirs."""
+    found = {}
+    for folder in cfg["archive_dirs"]:
+        try:
+            names = os.listdir(folder)
+        except OSError as e:
+            raise error(f"cannot list {folder}: {e}") from None
+        for name in names:
+            if re.fullmatch(r"vzdump-lxc-\d+-\d{4}_\d\d_\d\d-\d\d_\d\d_\d\d\.tar(\.(zst|gz|lzo))?", name):
+                guest, date = archive_name(name)
+                if date and (guest not in found or found[guest][0] < date):
+                    found[guest] = (date, os.path.join(folder, name))
+    return {guest: path for guest, (_, path) in found.items()}
+
+
+def next_archive(found, runs):
+    """Never drilled first, then the oldest last run. Ordering by last PASS alone would pick a
+    guest that keeps failing, or that has no probe, every night, and never the others."""
+    def order(guest):
+        last, passed = runs.get(guest, (None, None))
+        return (last["time"] if last else 0, passed["time"] if passed else 0, int(guest))
+    return found[min(found, key=order)] if found else None
+
+
+def cmd_run(args):
+    cfg = None
+    with drill_lock():
+        cfg = load_config(args.config)
+        if args.next:
+            args.archive = next_archive(archives(cfg), last_runs(history()))
+            if not args.archive:
+                raise error("no container archive in archive_dirs")
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+            signal.signal(number, Interrupts.handler)
+        if args.timeout:
+            signal.alarm(args.timeout)
+        report = Drill(cfg, args).execute()
+        signal.alarm(0)
+        publish(cfg, report)
+    with contextlib.suppress(OSError):
+        print(json.dumps(report) if args.json else summary(report), flush=True)
+    return exit_code(report)
+
+
+def summary(r):
+    lines = [f"{r['verdict']}: guest {r['guest']}, {r['archive']}" + (f": {r['detail']}" if r["detail"] else "")]
+    if r["restore_s"] is not None:
+        lines.append(f"  restored in {r['restore_s']} s" +
+                     (f", started in {r['boot_s']} s" if r["boot_s"] is not None else ""))
+    lines += [f"  probe {p['type']}: " + (f"ok after {p['after_s']} s" if p["ok"] else p.get("problem", "not run"))
+              for p in r["probes"]]
+    for key, title in (("dropped", "dropped from the config"), ("not_in_backup", "not in this backup"),
+                       ("leftovers", "LEFT BEHIND")):
+        if r[key]:
+            lines.append(f"  {title}: {', '.join(r[key])}")
+    if r.get("output"):
+        lines.append("  output:\n    " + "\n    ".join(r["output"].splitlines()[-15:]))
+    return "\n".join(lines)
+
+
+def cmd_plan(args):
+    cfg = load_config(args.config)
+    args.stdin, args.keep, args.size = False, False, None
+    drill = Drill(cfg, args)
+    drill.open()
+    try:
+        plan = build_plan(drill.read_config(), drill.guest, cfg["bridge"])
+    finally:
+        if drill.source:
+            drill.source.abort()
+    need = sum(v["bytes"] for v in plan["volumes"].values())
+    print(f"guest {drill.report['guest']}, archive of {drill.date:%Y-%m-%d %H:%M}, "
+          f"{drill.report['archive_age_h']} hours old\n\nConfig of the clone:")
+    for key, value in sorted({**plan["keep"], **plan["nets"]}.items()):
+        print(f"  {key}: {value}")
+    for key, vol in plan["volumes"].items():
+        print(f"  {key}: {human(vol['bytes'])} on {cfg['storage']} {','.join(vol['options'])}")
+    if plan["env"]:
+        print(f"  {len(plan['env'])} environment variable(s), values not shown")
+    print(f"\nDropped: {', '.join(plan['dropped']) or 'nothing'}")
+    print(f"Not in this backup: {', '.join(plan['not_in_backup']) or 'nothing'}")
+    print(f"Space needed: {human(need)}, memory: {plan['keep']['memory']} MB")
+    print(f"Probes: {', '.join(p['type'] for p in drill.guest['probe']) or 'none (the best verdict is BOOTED)'}")
+    refused = plan["refused"] or room_problem(need, int(plan["keep"]["memory"]),
+                                              storage_status(cfg["storage"]), available_mb(), cfg)
+    if refused:
+        print(f"A run would be SKIPPED: {refused}")
+    return 4 if refused else 0
+
+
+def age(timestamp):
+    hours = (time.time() - timestamp) / 3600
+    return f"{hours:.0f} h" if hours < 72 else f"{hours / 24:.0f} d"
+
+
+def cmd_status(args):
+    cfg = load_config(args.config)
+    runs, found = last_runs(history()), archives(cfg)
+    rows = [("GUEST", "LAST VERDICT", "AGE", "LAST PASS", "NEWEST ARCHIVE")]
+    for guest in sorted(set(runs) | set(found) | set(cfg["guest"]), key=lambda g: (len(g), g)):
+        last, passed = runs.get(guest, (None, None))
+        rows.append((guest, last["verdict"] if last else "never drilled", age(last["time"]) if last else "-",
+                     age(passed["time"]) if passed else "never",
+                     os.path.basename(found[guest]) if guest in found else "-"))
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    for row in rows:
+        print("  ".join(cell.ljust(w) for cell, w in zip(row, widths, strict=True)).rstrip())
+    return 0
+
+
+def cmd_cleanup(args):
+    cfg = load_config(args.config)
+    with drill_lock():
+        state, left = load_state(), []
+        if state:
+            if args.apply:
+                left = remove(state, *cfg["vmid_range"])
+                if not left:
+                    os.unlink(state_path())
+                    print(f"run {state['run']}: cleaned up")
+            else:
+                left = [f"run {state['run']} (guest {state['guest']}, VMID {state['vmid']}) did not finish; "
+                        "destroy what it left with: vzdrill cleanup --apply"]
+        # Guests with a marker but without a state file: S6 forbids destroying them.
+        for path in glob.glob(f"{PVE}/lxc/*.conf"):
+            vmid = os.path.basename(path)[:-5]
+            raw = read(path, "").split("\n[")[0]
+            if re.search(r"^#vzdrill run=", raw, re.M) and not (state and str(state["vmid"]) == vmid):
+                left.append(f"guest {vmid} was made by vzdrill but no state file proves which run; "
+                            f"check it, then: pct stop {vmid}; pct destroy {vmid}")
+    print("\n".join(left) if left else "nothing left behind")
+    return 2 if left else 0
+
+
+def cmd_doctor(args):
+    problems = 0
+
+    def report(name, problem, note=""):
+        nonlocal problems
+        problems += bool(problem)
+        print(f"{'PROBLEM' if problem else 'ok':8} {name}{': ' + str(problem or note) if problem or note else ''}")
+
+    def attempt(name, function):
+        try:
+            result = function()
+            report(name, None, result if isinstance(result, str) else "")
+            return result
+        except Stop as e:
+            report(name, e.detail)
+
+    report("root", None if os.geteuid() == 0 else "vzdrill must run as root")
+    for tool in ("pct", "pvesm", "pvesh", "ip", "nsenter", "lxc-info", "zstd", "gzip", "lzop"):
+        if not any(os.access(os.path.join(d, tool), os.X_OK) for d in ENV["PATH"].split(":")):
+            report(tool, "not found")
+    cfg = attempt("config", lambda: load_config(args.config))
+    if cfg:
+        first, last = cfg["vmid_range"]
+        attempt("storage", lambda: f"{human(storage_status(cfg['storage'])['avail'])} free on {cfg['storage']}")
+        attempt("VMID range", lambda: f"next is {pick_vmid(first, last, cfg['storage'])}")
+        report("memory", None, f"{available_mb()} MB available, {cfg['memory_reserve_mb']} MB reserved")
+        if bridge_exists(cfg["bridge"]):
+            attempt("bridge", lambda: require_isolated(cfg["bridge"]))
+        else:
+            report("bridge", None, f"{cfg['bridge']} will be created for each run")
+        attempt("archives", lambda: f"{len(archives(cfg))} guest(s) in {len(cfg['archive_dirs'])} folder(s)")
+        for name, guest in cfg["guest"].items():
+            if not guest["probe"]:
+                report(f"guest {name}", None, "no probe, the best verdict is BOOTED")
+        if cfg["notify"]:
+            report("notify", None if os.access(cfg["notify"][0], os.X_OK) else f"{cfg['notify'][0]} cannot be run")
+        for job in re.split(r"\n(?=\S)", read(f"{PVE}/jobs.cfg", "")):
+            if job.startswith("vzdump:") and re.search(r"^\s+all\s+1", job, re.M):
+                report("backup job", None, f"'{job.split()[1]}' takes all guests: exclude {first} to {last}")
+    attempt("leftovers", lambda: "an earlier run did not finish, see: vzdrill cleanup" if load_state() else "none")
+    report("vzdump", None, "a job is running now" if vzdump_running() else "")
+    return 2 if problems else 0
+
+
+def cmd_notify_test(args):
+    cfg = load_config(args.config)
+    if not cfg["notify"]:
+        raise error("config: notify is not set")
+    problem = notify(cfg["notify"], {"run": "test", "time": int(time.time()), "guest": "0", "verdict": "TEST",
+                                     "detail": "test message from vzdrill notify-test"})
+    print(problem or "the notification command succeeded; check that the message arrived")
+    return 2 if problem else 0
+
+
+def sha256_arg(text):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        raise argparse.ArgumentTypeError("not a SHA-256")
+    return text
+
+
+def duration_arg(text):
+    try:
+        return duration(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="vzdrill", description="Restore-test plain vzdump archives.")
+    p.add_argument("--version", action="version", version=f"vzdrill {VERSION}")
+    p.add_argument("--config", default=CONFIG, help=f"default: {CONFIG}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    plan = sub.add_parser("plan", help="show what a run would do; changes nothing")
+    plan.add_argument("archive")
+    plan.add_argument("--name", help="guest section to use, instead of the number in the file name")
+    plan.set_defaults(run=cmd_plan, sha256=None)
+
+    run = sub.add_parser("run", help="drill one archive")
+    run.add_argument("archive", nargs="?")
+    run.add_argument("--stdin", action="store_true", help="read the archive from standard input")
+    run.add_argument("--next", action="store_true", help="newest archive of the guest drilled longest ago")
+    run.add_argument("--name", help="guest section to use; required with --stdin")
+    run.add_argument("--keep", action="store_true", help="leave the guest in place for debugging")
+    run.add_argument("--json", action="store_true", help="print the report as JSON")
+    run.add_argument("--timeout", type=duration_arg, help='limit for the whole run, such as "2h"')
+    run.add_argument("--sha256", type=sha256_arg, help="expected SHA-256 of the archive")
+    run.add_argument("--size", type=int, help="expected size of the stream in bytes")
+    run.add_argument("--date", help="date of a streamed archive: ISO 8601, or a vzdump file name")
+    run.set_defaults(run=cmd_run)
+
+    sub.add_parser("status", help="last verdict per guest").set_defaults(run=cmd_status)
+    cleanup = sub.add_parser("cleanup", help="list what interrupted runs left behind")
+    cleanup.add_argument("--apply", action="store_true", help="destroy it")
+    cleanup.set_defaults(run=cmd_cleanup)
+    sub.add_parser("doctor", help="check the node and the config").set_defaults(run=cmd_doctor)
+    sub.add_parser("notify-test", help="send a test notification").set_defaults(run=cmd_notify_test)
+    return p
+
+
+def main(argv):
+    if argv == ["_net"]:
+        return cmd_net()
+    p = parser()
+    args = p.parse_args(argv)
+    if args.command == "run":
+        if bool(args.archive) + args.stdin + args.next != 1:
+            p.error("give exactly one of: an archive, --stdin, --next")
+        if args.stdin and not args.name:
+            p.error("--stdin needs --name")
+        if not args.stdin and (args.size is not None or args.date):
+            p.error("--size and --date are for --stdin")
+        if args.next and (args.name or args.sha256):
+            p.error("--name and --sha256 cannot be used with --next")
+    try:
+        if args.command not in ("run", "cleanup") and os.path.exists(state_path()):
+            say("warning: a run is in progress or did not finish; see: vzdrill cleanup")
+        return args.run(args)
+    except Stop as e:
+        say(f"{e.verdict}: {e.detail}" + (f"\n{e.output}" if e.output else ""))
+        return EXIT[e.verdict]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
