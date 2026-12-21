@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800" role="img" aria-label="vzdrill: from archive to verdict" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#5a6675"/></marker></defs>
+<rect width="1200" height="800" fill="#f7f8fa"/>
+<text x="40" y="46" font-size="24" fill="#1b2430" font-weight="700" text-anchor="start">vzdrill: from archive to verdict</text>
+<text x="40" y="72" font-size="15" fill="#5a6675" font-weight="400" text-anchor="start">The archive is only read. The guest is new, cut off from every network, and destroyed at the end.</text>
+<rect x="40" y="110" width="250" height="130" rx="8" fill="#e8f0fb" stroke="#3b6fb5" stroke-width="1.5"/>
+<text x="54" y="136" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">1. Archive</text>
+<text x="54" y="158" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">vzdump .tar.zst</text>
+<text x="54" y="177" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">local file, or stream over SSH</text>
+<text x="54" y="196" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">hashed while it is read</text>
+<rect x="330" y="110" width="250" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="344" y="136" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">2. Read the config</text>
+<text x="344" y="158" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">pct.conf, first in the archive</text>
+<text x="344" y="177" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">decompressed by vzdrill</text>
+<text x="344" y="196" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">nothing written yet</text>
+<rect x="620" y="110" width="250" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="634" y="136" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">3. Plan</text>
+<text x="634" y="158" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">keep known-safe keys only</text>
+<text x="634" y="177" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">enough memory and disk?</text>
+<text x="634" y="196" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">free VMID in the range</text>
+<rect x="910" y="110" width="250" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="924" y="136" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">4. Restore</text>
+<text x="924" y="158" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">pct restore &lt;vmid&gt; -</text>
+<text x="924" y="177" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">explicit volumes</text>
+<text x="924" y="196" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">marked with the run id</text>
+<path d="M290 175 L328 175" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M580 175 L618 175" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M870 175 L908 175" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="620" y="285" width="250" height="84" rx="8" fill="#fdf4dc" stroke="#a87a12" stroke-width="1.5"/>
+<text x="634" y="311" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">SKIPPED</text>
+<text x="634" y="333" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">privileged, template, no room</text>
+<path d="M745 240 L745 283" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="757" y="267" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">refused</text>
+<rect x="330" y="410" width="830" height="190" rx="12" fill="none" stroke="#8a96a5" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="346" y="434" font-size="13" fill="#5a6675" font-weight="600" text-anchor="start">Node: bridge with no uplink, no address, IPv6 off</text>
+<rect x="890" y="450" width="250" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="904" y="476" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">5. Rewrite the config</text>
+<text x="904" y="498" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">no bind mount, no device</text>
+<text x="904" y="517" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">no hook, no raw lxc line</text>
+<text x="904" y="536" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">no start at boot</text>
+<path d="M1035 240 L1035 448" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="620" y="450" width="230" height="130" rx="8" fill="#e8f0fb" stroke="#3b6fb5" stroke-width="1.5"/>
+<text x="634" y="476" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">6. Start</text>
+<text x="634" y="498" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">throwaway guest</text>
+<text x="634" y="517" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">same IP, but isolated</text>
+<text x="634" y="536" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">can it get out? must fail</text>
+<path d="M890 515 L852 515" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="350" y="450" width="230" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="364" y="476" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">7. Probes</text>
+<text x="364" y="498" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">tcp, http: in its network</text>
+<text x="364" y="517" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">exec: command in the guest</text>
+<text x="364" y="536" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">fresh: is the data recent?</text>
+<path d="M620 515 L582 515" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<rect x="40" y="450" width="250" height="130" rx="8" fill="#ffffff" stroke="#8a96a5" stroke-width="1.5"/>
+<text x="54" y="476" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">8. Destroy</text>
+<text x="54" y="498" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">only with a matching run id</text>
+<text x="54" y="517" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">guest, disks, bridge</text>
+<text x="54" y="536" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">leftover = ERROR</text>
+<path d="M350 515 L292 515" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<path d="M165 580 L165 638" fill="none" stroke="#5a6675" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="40" y="664" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">9. Verdict</text>
+<text x="125" y="664" font-size="13" fill="#5a6675" font-weight="400" text-anchor="start">history, metrics, notification</text>
+<rect x="40" y="682" width="265" height="76" rx="8" fill="#e6f4ea" stroke="#2f7d4a" stroke-width="1.5"/>
+<text x="54" y="708" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">PASS</text>
+<text x="54" y="730" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">the service answers</text>
+<rect x="325" y="682" width="265" height="76" rx="8" fill="#fdf4dc" stroke="#a87a12" stroke-width="1.5"/>
+<text x="339" y="708" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">BOOTED</text>
+<text x="339" y="730" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">starts, service not tested</text>
+<rect x="610" y="682" width="265" height="76" rx="8" fill="#fbeaea" stroke="#b23b3b" stroke-width="1.5"/>
+<text x="624" y="708" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">FAIL</text>
+<text x="624" y="730" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">bad backup, or service broken</text>
+<rect x="895" y="682" width="265" height="76" rx="8" fill="#fdf4dc" stroke="#a87a12" stroke-width="1.5"/>
+<text x="909" y="708" font-size="15" fill="#1b2430" font-weight="700" text-anchor="start">ERROR</text>
+<text x="909" y="730" font-size="13" fill="#1b2430" font-weight="400" text-anchor="start">drill impossible, backup unknown</text>
+</svg>
