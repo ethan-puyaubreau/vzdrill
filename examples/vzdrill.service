@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore-test one vzdump archive
+Documentation=https://github.com/ethan-puyaubreau/vzdrill
+After=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vzdrill run --next
+# 3 is BOOTED and 4 is SKIPPED: neither is a failure of the unit.
+SuccessExitStatus=3 4
+Nice=10
+IOSchedulingClass=idle
+# vzdrill cleans up on SIGTERM; give it the time to destroy the guest.
+TimeoutStartSec=4h
+TimeoutStopSec=15min
+KillMode=mixed
