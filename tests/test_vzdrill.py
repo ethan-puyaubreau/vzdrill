@@ -175,7 +175,8 @@ class Ownership(unittest.TestCase):
     def test_volumes(self):
         for volid in ("local-lvm:vm-990000-disk-0", "local:990000/vm-990000-disk-0.raw", "zfs:subvol-990000-disk-1"):
             self.assertTrue(v.own_volume(volid, 990000), volid)
-        for volid in ("local-lvm:vm-131-disk-0", "/srv", "local-lvm:vm-9900001-disk-0", "local:131/vm-990000-disk-0.raw", ""):
+        for volid in ("local-lvm:vm-131-disk-0", "/srv", "local-lvm:vm-9900001-disk-0",
+                      "local:131/vm-990000-disk-0.raw", ""):
             self.assertFalse(v.own_volume(volid, 990000), volid)
 
 
