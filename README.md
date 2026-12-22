@@ -8,13 +8,13 @@ Backup Server.
 
 ## Status
 
-Pre-release. There is no tagged version yet.
+v0.1.0 is the first release. It has been tested in a lab only.
 
 - Containers only. Virtual machine archives are reported as `SKIPPED`.
 - Tested on a nested Proxmox VE 9.3 node with small Alpine and Debian containers: see
   [docs/integration.md](docs/integration.md).
 - **Untested on Proxmox VE 8.**
-- Not yet done: seven unattended nights in a row, which v0.1.0 requires.
+- **Not yet run unattended** for several nights with the systemd timer.
 
 It runs as root on a Proxmox node and creates and destroys guests there. Read [Safety](#safety) first, and start on a
 node that you can afford to break.
@@ -24,7 +24,7 @@ node that you can afford to break.
 Python 3.11 or later is needed; Proxmox VE 8 and 9 ship it. There are no other dependencies.
 
 ```sh
-git clone https://github.com/ethan-puyaubreau/vzdrill
+git clone --branch v0.1.0 https://github.com/ethan-puyaubreau/vzdrill
 cd vzdrill
 install -m 755 vzdrill /usr/local/sbin/vzdrill
 ```

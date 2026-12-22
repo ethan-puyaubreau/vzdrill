@@ -1,8 +1,8 @@
-# vzdrill: specification (target v0.1.0)
+# vzdrill: specification (v0.1.0)
 
-Status: **approved and implemented for containers, not released.** Section 16 has the answers to the questions of the
+Status: **implemented for containers, released as v0.1.0.** Section 16 has the answers to the questions of the
 first draft, and section 18 what changed since. `[?]` marks what is still open. The results of the tests are in
-[docs/integration.md](docs/integration.md); what is missing for v0.1.0 is in section 15.
+[docs/integration.md](docs/integration.md); what v0.1.0 left undone is in sections 14 and 15.
 
 ![vzdrill, from archive to verdict](docs/vzdrill.svg)
 
@@ -341,6 +341,7 @@ snapshots); size and memory rules; config errors; verdict table; replay of the c
 `tests/integration.sh` runs them, with a few more: SHA-256, streams, SIGTERM, `--keep`, a dead notification channel.
 
 **Release gate:** all of these on PVE 8 and PVE 9, and seven nights in a row on the author's lab.
+v0.1.0 was released without PVE 8 and without the seven nights; the README says so.
 
 ## 15. Milestones
 
@@ -350,7 +351,7 @@ snapshots); size and memory rules; config errors; verdict table; replay of the c
 | M1 | `plan`, `doctor`, allowlist, unit tests | Hostile configs are all refused or cleaned | Done |
 | M2 | `run`, `cleanup`, scenarios 1 to 13 | All green on PVE 9 | Done, on a nested PVE 9.3 |
 | M3 | `--next`, `status`, metrics, notification, PVE 8 | Seven nights unattended | Code done; **no test on PVE 8, no unattended nights** |
-| M4 | README, examples, demo recording, public v0.1.0 | A stranger succeeds from the README alone | README and examples done; **no recording, not tried by a stranger, not released** |
+| M4 | README, examples, demo recording, public v0.1.0 | A stranger succeeds from the README alone | README and examples done; released; **no recording, not tried by a stranger** |
 
 ## 16. Answers and open questions
 

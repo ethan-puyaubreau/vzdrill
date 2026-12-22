@@ -32,7 +32,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.1.0-dev"
+VERSION = "0.1.0"
 CONFIG = "/etc/vzdrill.toml"
 STATE_DIR = "/var/lib/vzdrill"
 LOCK = "/run/vzdrill.lock"
